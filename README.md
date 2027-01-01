@@ -20,8 +20,6 @@
   <img src="assets/screenshots/settings.png" width="190" alt="Settings page">
 </div>
 
-<p align="center"><sub>Actual Android 17 screenshots of Tag Finder 0.5.5. The trackers, photos, acknowledgements and map reports are synthetic demo data for Keys, Wallet and Luggage in a public map area. Not live GPS and no real account or personal data is shown.</sub></p>
-
 ## A Tile app alternative for Android
 
 Tag Finder is an open-source alternative to the official Tile app for Android. If you already own Tile Bluetooth trackers and do not want to move everything into Life360, sign in with your existing Tile account, select your trackers and keep using them from a small, local-first app. It is not a modified Tile APK, and it is not affiliated with or endorsed by Tile or Life360.
@@ -42,7 +40,7 @@ Use it as a Tile app replacement on Android to ring a Tile without Life360, chec
 
 ## Tag Finder and the original Tile app
 
-| Feature | Original Tile | Tag Finder | Plain-English note |
+| Feature | Original Tile | Tag Finder | Note |
 |---|:---:|:---:|---|
 | **Ring and stop a Tile** | ✅ | ✅ | Works nearby without internet after setup. |
 | **Find nearby** | ✅ | ✅ | Shows a signal guide and whether you're getting warmer or colder. It does not show exact metres or direction. |
@@ -74,7 +72,7 @@ Use it as a Tile app replacement on Android to ring a Tile without Life360, chec
 ## Get started
 
 1. [Download the latest signed APK](https://github.com/StannyByte/tile-app-alternative/releases/latest) and open it on Android. Approve the Android installation prompt.
-2. Sign in with your Tile email and password and select the trackers you want to add. Setup uses an unofficial Tile account connection over HTTPS; your password is sent directly to Tile and is not stored by Tag Finder.
+2. Sign in with your Tile email and password and select the trackers you want to add.
 3. Allow **Nearby devices** for Bluetooth controls. Only previously activated compatible trackers and supported owner accounts can be added. Life360-only sign-ins are not verified.
 4. Test **Ring** and **Stop** with each tracker detached and away from people, animals and ears.
 
