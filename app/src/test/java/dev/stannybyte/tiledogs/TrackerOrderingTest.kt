@@ -38,8 +38,8 @@ class TrackerOrderingTest {
     @Test fun orderingPreservedThroughReplaceAddAndRemoveAndRejectsInvalidMoves() {
         val rows=CollarVaultCodec.decode(JSONArray().put(legacy(1)).put(legacy(2)).put(legacy(3))
             .toString().toByteArray())
-        val fresh=CollarGrant("0000000000000004","Fresh",null,ByteArray(16){4})
-        val added=CollarGrant("0000000000000005","Added",null,ByteArray(16){5})
+        val fresh=CollarGrant("0000000000000004","Fresh",null,ByteArray(16){4}, AccountTrackerRole.OWNER)
+        val added=CollarGrant("0000000000000005","Added",null,ByteArray(16){5}, AccountTrackerRole.OWNER)
         try{
             val moved=DogMutations.move(rows,rows[1].dog.id,-1)
             assertSame(moved,DogMutations.move(moved,moved.first().dog.id,-1))

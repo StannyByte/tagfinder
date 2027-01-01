@@ -52,8 +52,8 @@ android {
         minSdk = 33
         targetSdk = 37
         buildConfigField("String", "PUBLIC_UPDATE_REPOSITORY", "\"$publicUpdateRepository\"")
-        versionCode = 12
-        versionName = "0.4.5"
+        versionCode = 18
+        versionName = "0.5.5"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -62,7 +62,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true; buildConfig = true }
-    // Never declare sideload privileges in debug or private preview APKs.
+    // Never declare sideload privileges in debug or development APKs.
     if (publicUpdateRepository.isNotEmpty()) {
         sourceSets.getByName("release").manifest.srcFile("src/publicUpdater/AndroidManifest.xml")
     }
@@ -116,6 +116,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.2")
     implementation("org.maplibre.gl:android-sdk-opengl:13.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")

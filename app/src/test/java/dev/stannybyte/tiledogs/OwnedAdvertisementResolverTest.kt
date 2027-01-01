@@ -5,7 +5,7 @@ import org.junit.Test
 
 class OwnedAdvertisementResolverTest {
     @Test fun legacyAndRotatingAdvertisementsResolveOnlyOwner() {
-        val owner = CollarGrant("0011223344556677", "Synthetic", null, ByteArray(16) { it.toByte() })
+        val owner = CollarGrant("0011223344556677", "Synthetic", null, ByteArray(16) { it.toByte() }, AccountTrackerRole.OWNER)
         val resolver = OwnedAdvertisementResolver(listOf(owner))
         assertEquals(owner.id, resolver.resolve("00:11:22:33:44:55", null)?.id)
         assertEquals(owner.id, resolver.resolve("C0:11:22:33:44:55", null)?.id)
@@ -27,8 +27,8 @@ class OwnedAdvertisementResolverTest {
     }
 
     @Test fun collisionInLegacyAddressDoesNotChooseArbitrarily() {
-        val one = CollarGrant("0011223344556677","One",null,ByteArray(16) { 1 })
-        val two = CollarGrant("C011223344556688","Two",null,ByteArray(16) { 2 })
+        val one = CollarGrant("0011223344556677","One",null,ByteArray(16) { 1 }, AccountTrackerRole.OWNER)
+        val two = CollarGrant("C011223344556688","Two",null,ByteArray(16) { 2 }, AccountTrackerRole.OWNER)
         val resolver = OwnedAdvertisementResolver(listOf(one,two))
         assertNull(resolver.resolve("C0:11:22:33:44:55",null))
         one.close()

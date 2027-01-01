@@ -43,7 +43,7 @@ class ProfilePersistenceTest {
             val store = SecureCollarStore(context)
             val id = ProfileId.create()
             val originalKey = ByteArray(16) { it.toByte() }
-            val bootstrap = CollarGrant("0011223344556677", "Synthetic", null, originalKey.copyOf())
+            val bootstrap = CollarGrant("0011223344556677", "Synthetic", null, originalKey.copyOf(), AccountTrackerRole.OWNER)
             // Ensure the same debug-package AndroidKeystore AES key exists.
             store.mergeAuthorised(listOf(bootstrap))
             val legacy = JSONArray().put(JSONObject()
@@ -111,7 +111,7 @@ class ProfilePersistenceTest {
             }, null, null)
             val store = SecureCollarStore(context)
             val repo = DogRepository(store, DogPhotoStore(context))
-            repo.addAuthorised(listOf(CollarGrant("0011223344556677", "Synthetic", null, ByteArray(16) { 1 })))
+            repo.addAuthorised(listOf(CollarGrant("0011223344556677", "Synthetic", null, ByteArray(16) { 1 }, AccountTrackerRole.OWNER)))
             val id = repo.profiles().single().id
             repo.setPhoto(id, selectedUri)
             val profile = repo.profiles().single()
@@ -156,7 +156,7 @@ class ProfilePersistenceTest {
             assertTrue(reopened.recordPhoneSighting(id, 0L, PhoneSighting(0.0, 0.0, 10f, 9990L, 10_000L)))
             assertTrue(reopened.recordBattery(id, 0L, BatteryReading(BatterySource.STANDARD_BLE, 10_010L, percent = 70)))
             reopened.rename(id, "Renamed")
-            reopened.replace(id, CollarGrant("0011223344556688", "Replacement", null, ByteArray(16) { 2 }))
+            reopened.replace(id, CollarGrant("0011223344556688", "Replacement", null, ByteArray(16) { 2 }, AccountTrackerRole.OWNER))
             val replaced = reopened.profiles().single()
             assertEquals(id, replaced.id)
             assertEquals("Renamed", replaced.name)
@@ -182,6 +182,76 @@ class ProfilePersistenceTest {
             assertFalse(File(context.noBackupFilesDir, "dog-photos/$id").exists())
         } finally {
             fixtureUri?.let { resolver.delete(it, null, null) }
+            context.fixtureDirectory.deleteRecursively()
+        }
+    }
+
+    @Test fun localHideRestoreAndBatteryNotePersistAcrossRepositoryReopen() = runBlocking {
+        val context = fixture()
+        val note = System.currentTimeMillis() - 60_000L
+        try {
+            val repo = DogRepository(SecureCollarStore(context))
+            repo.addAuthorised(listOf(
+                CollarGrant("0011223344556677", "Keys", null, ByteArray(16) { 1 }, AccountTrackerRole.OWNER),
+                CollarGrant("0011223344556688", "Wallet", null, ByteArray(16) { 2 }, AccountTrackerRole.OWNER),
+            ))
+            val keys = repo.profiles().first { it.name == "Keys" }
+            val low = BatteryReading(BatterySource.STANDARD_BLE, System.currentTimeMillis() - 1_000L, percent = 12)
+            assertTrue(repo.recordBattery(keys.id, 0L, low))
+            assertTrue(repo.recordBatteryReplacement(keys.id, 0L, note))
+            assertFalse(repo.recordBatteryReplacement(keys.id, 1L, note + 1L))
+
+            repo.setHidden(keys.id, 0L, true)
+            assertEquals(listOf("Wallet"), repo.profiles().map { it.name })
+            val hidden = repo.profiles(includeHidden = true).first { it.id == keys.id }
+            assertTrue(hidden.hiddenLocally)
+            assertEquals(1L, hidden.assignmentRevision)
+            assertEquals(note, hidden.localBatteryReplacedAt)
+            assertEquals(low, hidden.battery)
+            assertFalse(repo.recordBatteryReplacement(keys.id, 1L, note + 2L))
+            assertFalse(repo.recordBattery(keys.id, 1L,
+                BatteryReading(BatterySource.STANDARD_BLE, System.currentTimeMillis(), percent = 80)))
+
+            // Reopen the encrypted vault: hidden state and local note persist,
+            // while hidden rows stay excluded from active readers.
+            val reopened = DogRepository(SecureCollarStore(context))
+            assertEquals(listOf("Wallet"), reopened.profiles().map { it.name })
+            val persisted = reopened.profiles(includeHidden = true).first { it.id == keys.id }
+            assertTrue(persisted.hiddenLocally)
+            assertEquals(note, persisted.localBatteryReplacedAt)
+            assertEquals(low, persisted.battery)
+
+            reopened.setHidden(keys.id, 1L, false)
+            val restored = reopened.profiles().first { it.id == keys.id }
+            assertFalse(restored.hiddenLocally)
+            assertEquals(2L, restored.assignmentRevision)
+            assertEquals(note, restored.localBatteryReplacedAt)
+            assertEquals(low, restored.battery)
+
+            assertTrue(reopened.recordBatteryReplacement(keys.id, 2L, note + 5_000L))
+            val updated = reopened.profiles().first { it.id == keys.id }
+            assertEquals(note + 5_000L, updated.localBatteryReplacedAt)
+            assertEquals(low, updated.battery)
+            assertEquals(2L, updated.assignmentRevision)
+            assertTrue(reopened.recordBatteryReplacement(keys.id, 2L, null))
+            val cleared = reopened.profiles().first { it.id == keys.id }
+            assertNull(cleared.localBatteryReplacedAt)
+            assertEquals(low, cleared.battery)
+            assertEquals(2L, cleared.assignmentRevision)
+
+            assertTrue(reopened.recordBatteryReplacement(keys.id, 2L, note + 6_000L))
+            reopened.replace(keys.id,
+                CollarGrant("0011223344556699", "Replacement", null, ByteArray(16) { 3 }, AccountTrackerRole.OWNER))
+            val replaced = reopened.profiles().first { it.id == keys.id }
+            assertEquals("Keys", replaced.name)
+            assertNull(replaced.localBatteryReplacedAt)
+            assertNull(replaced.battery)
+            assertEquals(3L, replaced.assignmentRevision)
+
+            reopened.remove(keys.id)
+            assertTrue(reopened.profiles().none { it.id == keys.id })
+            assertEquals(listOf("Wallet"), reopened.profiles().map { it.name })
+        } finally {
             context.fixtureDirectory.deleteRecursively()
         }
     }

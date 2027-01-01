@@ -3,12 +3,28 @@ package dev.stannybyte.tiledogs
 import java.util.Locale
 import java.util.UUID
 
+/** Role is a scoped observation at sign-in, not a perpetual account entitlement.
+ * LEGACY is only for an already-enrolled profile loaded from an older vault.
+ * SHARED denotes an inventory item whose owner differs, not a proven BLE grant.
+ * New shared/unknown items are display-only until revocable access is verified.
+ */
+enum class AccountTrackerRole {
+    OWNER, SHARED, UNKNOWN, LEGACY;
+
+    val canPersistOfflineGrant: Boolean get() = this == OWNER || this == LEGACY
+    val canEnroll: Boolean get() = this == OWNER
+    /** Older vaults predate role capture; they are already enrolled locally. */
+    val canUseOwnerTools: Boolean get() = this == OWNER || this == LEGACY
+}
+
 /** Metadata is safe for UI; neither address nor key is printed by toString. */
 class CollarGrant(
     val id: String,
     val title: String,
     address: String?,
     private val key: ByteArray,
+    val accountRole: AccountTrackerRole,
+    val deviceInfo: TrackerDeviceInfo? = null,
 ) : AutoCloseable {
     val address = address?.uppercase(Locale.ROOT)
     init {
@@ -16,10 +32,12 @@ class CollarGrant(
         require(title.isNotBlank() && title.length <= 100)
         require(this.address == null || ADDRESS.matches(this.address))
         require(key.size == 16)
+        require(accountRole.canPersistOfflineGrant)
+        require(deviceInfo == null || accountRole.canEnroll)
     }
     fun keyCopy(): ByteArray = key.copyOf()
     override fun close() = key.fill(0)
-    override fun toString() = "CollarGrant(redacted)"
+    override fun toString() = "TrackerGrant(redacted)"
     companion object {
         private val ADDRESS = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
     }
@@ -39,10 +57,14 @@ data class DogCollar(
     val activityClearedAt: Long? = null,
     // RSSI timestamp belongs to an actual advertisement, not a later GATT ACK.
     val signalAt: Long? = if (rssi != null) seenAt else null,
-    val ringSound: RingSound = RingSound.FIND,
-    val verifiedRingSounds: Set<RingSound> = emptySet(),
+    val deviceInfo: TrackerDeviceInfo? = null,
+    // Local-only management; provider visibility and battery remain independent.
+    val hiddenLocally: Boolean = false,
+    val localBatteryReplacedAt: Long? = null,
+    // Optional owner-authored "If found" note. Local only; never sent or encoded with IDs.
+    val ownerContactNote: String? = null,
 ) {
-    override fun toString() = "DogCollar(redacted)"
+    override fun toString() = "TrackerRecord(redacted)"
 }
 
 /** No cloud-account passwords or broad HA credentials belong in the store. */
@@ -51,10 +73,12 @@ class EnrolledCollar(
     val grant: CollarGrant,
 ) : AutoCloseable {
     override fun close() = grant.close()
-    override fun toString() = "EnrolledCollar(redacted)"
+    override fun toString() = "EnrolledTracker(redacted)"
     companion object {
-        fun new(grant: CollarGrant): EnrolledCollar =
-            EnrolledCollar(DogCollar(UUID.randomUUID().toString(),grant.title,grant.id),grant)
+        fun new(grant: CollarGrant): EnrolledCollar {
+            require(grant.accountRole.canEnroll) { "New tracker ownership is not verified" }
+            return EnrolledCollar(DogCollar(UUID.randomUUID().toString(),grant.title,grant.id,deviceInfo=grant.deviceInfo),grant)
+        }
     }
 }
 

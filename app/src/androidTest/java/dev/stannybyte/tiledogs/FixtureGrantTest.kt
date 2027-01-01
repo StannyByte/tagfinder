@@ -16,7 +16,7 @@ class FixtureGrantTest {
         val before = vault.load()
         try { assertTrue("Fixture needs a clean debug package", before.isEmpty()) }
         finally { before.forEach { it.close() } }
-        val fake = CollarGrant("0011223344556677", "Test Tracker", null, ByteArray(16) { it.toByte() })
+        val fake = CollarGrant("0011223344556677", "Test Tracker", null, ByteArray(16) { it.toByte() }, AccountTrackerRole.OWNER)
         vault.mergeAuthorised(listOf(fake))
         val after = vault.load()
         try {

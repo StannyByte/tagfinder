@@ -21,7 +21,7 @@ class LiveDiagnosticWindowTest {
         window.set(true);assertTrue(window.enabled())
     }
     @Test fun logcatCodeAllowlistRejectsEvenValidLookingSecret() {
-        for(code in listOf("ABCDEF1234567890","USER_JOHN","TOKEN_1234","GATT_CLOSE_12345678","GATT_CLOSE_133_123","READY_GATT_CLOSE_12345678","READY_GATT_CLOSE_ADDRESS"))
+        for(code in listOf("ABCDEF1234567890","USER_ALICE","TOKEN_1234","GATT_CLOSE_12345678","GATT_CLOSE_133_123","READY_GATT_CLOSE_12345678","READY_GATT_CLOSE_ADDRESS"))
             assertEquals("REDACTED",LiveDiagnosticCodes.filter(code))
         for(code in listOf("STARTED_BOOST","STARTED_PULSE","READY_AUTHENTICATED","READY_NO_FRESH_ADVERT","READY_UNSOLICITED_REPLY","READY_LINK_INVALIDATED","READY_GATT_CLOSE_UNKNOWN","READY_GATT_CLOSE_133","SCAN_FAILED_2","GATT_CLOSE_133","GATT_CLOSE_133_2","TPS_ADVERTISED"))
             assertEquals(code,LiveDiagnosticCodes.filter(code))

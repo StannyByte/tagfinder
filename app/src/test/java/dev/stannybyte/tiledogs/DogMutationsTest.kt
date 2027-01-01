@@ -6,9 +6,25 @@ import org.junit.Test
 class DogMutationsTest {
     private fun fixture(id: String, title: String, transport: String) = EnrolledCollar(
         DogCollar(id,title,transport,seenAt = 1000L,rssi = -50),
-        CollarGrant(transport,title,null,ByteArray(16){1})
+        CollarGrant(transport,title,null,ByteArray(16){1}, AccountTrackerRole.OWNER)
     )
 
+    @Test fun deviceInfoFollowsAssignmentAndNeverTransfersToAnotherTracker(){
+        val info=TrackerDeviceInfo(1_600_000_000_000L,model="Tile Pro")
+        val grant=CollarGrant("0000000000000001","Example",null,ByteArray(16),AccountTrackerRole.OWNER,info)
+        val existing=EnrolledCollar.new(grant)
+        val refreshed=CollarGrant(grant.id,"Example",null,ByteArray(16),AccountTrackerRole.OWNER,
+            TrackerDeviceInfo(info.fetchedAt+1,model="Tile Mate"))
+        val replacement=CollarGrant("0000000000000002","Replacement",null,ByteArray(16),AccountTrackerRole.OWNER)
+        try {
+            val same=DogMutations.mergeAuthorised(listOf(existing),listOf(refreshed)).single()
+            assertEquals(existing.dog.assignmentRevision,same.dog.assignmentRevision)
+            assertEquals("Tile Mate",same.dog.deviceInfo?.model)
+            val changed=DogMutations.replace(listOf(same),same.dog.id,replacement).single()
+            assertEquals(same.dog.assignmentRevision+1,changed.dog.assignmentRevision)
+            assertNull(changed.dog.deviceInfo)
+        }finally{existing.close();refreshed.close();replacement.close()}
+    }
     @Test fun reorderIsAtomicAndPreservesIdentity() {
         val a=fixture("a","A","tag-a")
         val b=fixture("b","B","tag-b")
@@ -26,10 +42,10 @@ class DogMutationsTest {
         } finally { original.forEach{it.close()} }
     }
     @Test fun genericKeysWalletAndLuggageAssignmentsRemainIndependent() {
-        val keys=EnrolledCollar.new(CollarGrant("0000000000000001","Keys",null,ByteArray(16){1}))
-        val wallet=EnrolledCollar.new(CollarGrant("0000000000000002","Wallet",null,ByteArray(16){2}))
-        val luggage=EnrolledCollar.new(CollarGrant("0000000000000003","Luggage",null,ByteArray(16){3}))
-        val replacement=CollarGrant("0000000000000004","New tracker",null,ByteArray(16){4})
+        val keys=EnrolledCollar.new(CollarGrant("0000000000000001","Keys",null,ByteArray(16){1}, AccountTrackerRole.OWNER))
+        val wallet=EnrolledCollar.new(CollarGrant("0000000000000002","Wallet",null,ByteArray(16){2}, AccountTrackerRole.OWNER))
+        val luggage=EnrolledCollar.new(CollarGrant("0000000000000003","Luggage",null,ByteArray(16){3}, AccountTrackerRole.OWNER))
+        val replacement=CollarGrant("0000000000000004","New tracker",null,ByteArray(16){4}, AccountTrackerRole.OWNER)
         try {
             val renamed=DogMutations.rename(listOf(keys,wallet,luggage),keys.dog.id,"Car keys")
             val replaced=DogMutations.replace(renamed,keys.dog.id,replacement)
@@ -55,7 +71,7 @@ class DogMutationsTest {
 
     @Test fun replacingPreservesDogIdButNotRetiredObservations() {
         val old=fixture("synthetic-item","Item","synthetic-old")
-        val new=CollarGrant("synthetic-new","New",null,ByteArray(16){2})
+        val new=CollarGrant("synthetic-new","New",null,ByteArray(16){2}, AccountTrackerRole.OWNER)
         val row=DogMutations.replace(listOf(old),old.dog.id,new).single()
         assertEquals(old.dog.id,row.dog.id)
         assertEquals(old.dog.name,row.dog.name)
@@ -69,7 +85,7 @@ class DogMutationsTest {
     @Test fun rejectAccidentalReassignmentInsteadOfSilentlyMovingAnotherDog() {
         val one=fixture("synthetic-one","One","synthetic-old")
         val two=fixture("synthetic-two","Two","synthetic-occupied")
-        val incoming=CollarGrant("synthetic-occupied","Two",null,ByteArray(16){2})
+        val incoming=CollarGrant("synthetic-occupied","Two",null,ByteArray(16){2}, AccountTrackerRole.OWNER)
         assertThrows(IllegalArgumentException::class.java) {
             DogMutations.replace(listOf(one,two),one.dog.id,incoming)
         }
@@ -80,14 +96,14 @@ class DogMutationsTest {
     @Test fun photoAndIdentityPreservedOnReplacementAndReauthButOldObservationsNeverSurvive() {
         val old = fixture("synthetic-item", "Item", "synthetic-old")
         val photo = "00000000-0000-4000-8000-000000000002"
-        val profile = old.dog.copy(photoRevision = photo, assignmentRevision = 7L, ringSound=RingSound.ONE_BIP, verifiedRingSounds=setOf(RingSound.ONE_BIP),
+        val profile = old.dog.copy(photoRevision = photo, assignmentRevision = 7L,
             phoneSighting = PhoneSighting(0.0, 0.0, 10f, 1000L, 1000L),
             battery = BatteryReading(BatterySource.STANDARD_BLE, 1100L, percent = 63))
         val row = EnrolledCollar(profile, old.grant)
-        val same = CollarGrant(old.grant.id, "Refreshed", null, ByteArray(16) { 2 })
+        val same = CollarGrant(old.grant.id, "Refreshed", null, ByteArray(16) { 2 }, AccountTrackerRole.OWNER)
         val merged = DogMutations.mergeAuthorised(listOf(row), listOf(same)).single()
         assertEquals(profile, merged.dog)
-        val fresh = CollarGrant("different", "Fresh", null, ByteArray(16) { 3 })
+        val fresh = CollarGrant("different", "Fresh", null, ByteArray(16) { 3 }, AccountTrackerRole.OWNER)
         val replaced = DogMutations.replace(listOf(merged), row.dog.id, fresh).single()
         assertEquals(row.dog.id, replaced.dog.id)
         assertEquals(row.dog.name, replaced.dog.name)
@@ -97,24 +113,7 @@ class DogMutationsTest {
         assertNull(replaced.dog.rssi)
         assertNull(replaced.dog.phoneSighting)
         assertNull(replaced.dog.battery)
-        assertEquals(RingSound.FIND,replaced.dog.ringSound)
-        assertTrue(replaced.dog.verifiedRingSounds.isEmpty())
         old.close(); same.close(); fresh.close()
-    }
-
-    @Test fun ringSoundSelectionIsAssignmentScopedAndIndependent() {
-        val a=fixture("a","Keys","tag-a");val b=fixture("b","Wallet","tag-b")
-        try {
-            val rows=listOf(a,b)
-            val stale=DogMutations.current(rows,a.dog.id,1L){it.copy(ringSound=RingSound.ONE_BIP,verifiedRingSounds=setOf(RingSound.ONE_BIP))}
-            assertFalse(stale.accepted);assertFalse(stale.changed)
-            val chosen=DogMutations.current(rows,a.dog.id,0L){it.copy(ringSound=RingSound.ONE_BIP,verifiedRingSounds=setOf(RingSound.ONE_BIP))}
-            assertTrue(chosen.accepted);assertTrue(chosen.changed)
-            assertEquals(RingSound.ONE_BIP,chosen.rows[0].dog.ringSound)
-            assertEquals(RingSound.FIND,chosen.rows[1].dog.ringSound)
-            assertTrue(chosen.rows[1].dog.verifiedRingSounds.isEmpty())
-            assertEquals(a.dog.assignmentRevision,chosen.rows[0].dog.assignmentRevision)
-        }finally{a.close();b.close()}
     }
 
     @Test fun staleAssignmentAndOutOfOrderRadioUpdatesAreRejected() {
@@ -174,8 +173,8 @@ class DogMutationsTest {
     }
 
     @Test fun addressCollisionCannotSilentlyReplaceAnotherTracker() {
-        val first = CollarGrant("tracker-a", "One", "02:00:00:00:00:01", ByteArray(16))
-        val second = CollarGrant("tracker-b", "Two", first.address, ByteArray(16))
+        val first = CollarGrant("tracker-a", "One", "02:00:00:00:00:01", ByteArray(16), AccountTrackerRole.OWNER)
+        val second = CollarGrant("tracker-b", "Two", first.address, ByteArray(16), AccountTrackerRole.OWNER)
         val current = EnrolledCollar.new(first)
         try {
             assertThrows(IllegalArgumentException::class.java) {

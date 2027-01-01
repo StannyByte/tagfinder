@@ -30,6 +30,8 @@ internal data class NetworkMapResult(
     /** Optional independent account-reported coarse statuses, keyed by current dog UUID.
      * Retrieval time is not a physical battery measurement timestamp. */
     val batteries: Map<String, BatteryReading> = emptyMap(),
+    val freshReportTimes:Map<ReadyAssignment,Long> = emptyMap(),
+    val deviceInfos:Map<ReadyAssignment,TrackerDeviceInfo> = emptyMap(),
 ) {
     enum class Status { OK, SIGN_IN_REQUIRED, UNAVAILABLE }
     override fun toString() = "NetworkMapResult($status, count=${reports.size})"
@@ -300,6 +302,7 @@ internal class TileNetworkClient(context: Context) {
         currentTargets: suspend () -> List<NetworkMapTarget>,
         rememberSession: () -> Boolean,
         enabled: () -> Boolean,
+        range: TileHistoryRange = TileHistoryRange.DEFAULT,
         email: String? = null,
         password: String? = null,
     ): TileHistoryResult = mutex.withLock {
@@ -307,9 +310,7 @@ internal class TileNetworkClient(context: Context) {
             val initial = currentTargets()
             prepare(initial, enabled(), rememberSession(), replacingSession = email != null)
             if (!enabled() || target !in initial) return@withContext TileHistoryResult(TileHistoryResult.Status.STALE_ASSIGNMENT)
-            val end = System.currentTimeMillis()
-            val start = end - TileHistoryCodec.QUERY_WINDOW_MS
-            require(start > 0L)
+            val (start, end) = TileHistoryCodec.requestWindow(range, System.currentTimeMillis())
             val response = TilePythonRuntime.monitor.withLock runtime@ {
                 val current = currentTargets()
                 val latest = prepare(current, enabled(), rememberSession(), replacingSession = email != null)
@@ -455,6 +456,7 @@ internal class TileNetworkClient(context: Context) {
             val stillOwned = TileNetworkCodec.enrolledIntersection(requestTargets, current)
             val next = resultState.getJSONObject("reports")
             var updated = 0
+            val freshReportTimes=mutableMapOf<ReadyAssignment,Long>()
             val rows = result.optJSONArray("reports")
             if (rows != null && rows.length() <= 16) for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
@@ -467,6 +469,7 @@ internal class TileNetworkClient(context: Context) {
                 next.put(key, TileNetworkCodec.reportJson(chosen))
                 if (chosen == data) {
                     updated++
+                    freshReportTimes[ReadyAssignment(target.dogId,target.assignmentRevision)]=data.reportedAt
                     appendHistory(resultState, target, old, chosen, System.currentTimeMillis())
                 }
             }
@@ -479,6 +482,24 @@ internal class TileNetworkClient(context: Context) {
                 if (fetchedAt <= 0 || fetchedAt > System.currentTimeMillis() + 60_000L) continue
                 val reading = BatteryCapability.account(row.optString("reportedStatus"), fetchedAt) ?: continue
                 batteries[owner.dogId] = reading
+            }
+            // The Python adapter supplies deviceInfos only with fresh,
+            // explicit authenticated subject/owner UUID equality. Match them
+            // independently to the exact currently-enrolled assignment.
+            val deviceInfos = mutableMapOf<ReadyAssignment,TrackerDeviceInfo>()
+            val deviceRows = result.optJSONArray("deviceInfos")
+            if (deviceRows != null && deviceRows.length() <= 16) {
+                val seenIds = mutableSetOf<ReadyAssignment>()
+                val duplicateIds = mutableSetOf<ReadyAssignment>()
+                for (index in 0 until deviceRows.length()) {
+                    val row = deviceRows.optJSONObject(index) ?: continue
+                    val owner = stillOwned.singleOrNull { it.tileId == row.opt("id") } ?: continue
+                    val target = ReadyAssignment(owner.dogId,owner.assignmentRevision)
+                    if(!seenIds.add(target)){duplicateIds.add(target);continue}
+                    val data = TrackerDeviceInfoCodec.parse(row.optJSONObject("deviceInfo"),System.currentTimeMillis()) ?: continue
+                    deviceInfos[target]=data
+                }
+                duplicateIds.forEach{deviceInfos.remove(it)}
             }
             val status = when (result.optString("status")) {
                 "ok" -> NetworkMapResult.Status.OK
@@ -504,7 +525,7 @@ internal class TileNetworkClient(context: Context) {
             vault.writeOrErase(resultState)
             NetworkMapResult(status, reports(resultState, current),
                 TileNetworkCodec.sessionValid(resultState.optJSONObject("session"), System.currentTimeMillis()),
-                updated, batteries.toMap())
+                updated, batteries.toMap(), freshReportTimes.toMap(), deviceInfos.toMap())
         }
     }
 

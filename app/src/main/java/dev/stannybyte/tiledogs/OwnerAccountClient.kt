@@ -7,21 +7,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
-import org.json.JSONObject
-import java.util.Base64
 
 /**
- * Uses the normal account login from a pinned, unmodified, public Tile BLE
- * compatibility library. Only needed to obtain the owner's own collar grants.
+ * Uses the published legacy client sequence and separately documented login
+ * and tracker detail ownership fields. No shared or unknown grant is persisted.
  * The vendor does not promise third-party API availability.
  */
 class OwnerAccountClient(context: Context) {
     private val context = context.applicationContext
 
-    suspend fun signIn(email: String, password: String): List<CollarGrant> {
+    internal suspend fun signIn(email: String, password: String): List<AccountInventoryEntry> {
         // withContext may be cancelled at its delivery boundary; retain
         // temporary ownership until the caller actually receives the grants.
-        var pending: List<CollarGrant> = emptyList()
+        var pending: List<AccountInventoryEntry> = emptyList()
         try {
             val delivered = withContext(Dispatchers.IO) {
                 require(email.isNotBlank() && password.isNotBlank())
@@ -43,34 +41,7 @@ class OwnerAccountClient(context: Context) {
                 } catch (_: Exception) {
                     throw OperationFailure("Tile sign-in is unavailable on this device", "AUTH_RUNTIME")
                 }
-                require(result.length <= 65536) { "Unexpected account data" }
-                val response = JSONObject(result)
-                when (response.getString("status")) {
-                    "invalid_auth" -> throw OperationFailure("Tile sign-in was rejected. Check your account details.", "AUTH_INVALID")
-                    "unavailable" -> throw OperationFailure("Tile account service is unavailable. Check your internet connection and try again.", "AUTH_SERVICE")
-                    "ok" -> Unit
-                    else -> throw OperationFailure("Tile account service returned an unexpected response", "AUTH_RESPONSE")
-                }
-                val array = response.getJSONArray("collars")
-                if (array.length() == 0) throw OperationFailure("No compatible trackers were provided by your Tile account.", "AUTH_NO_TRACKERS")
-                if (array.length() > 16) throw OperationFailure("This account contains too many trackers to import safely.")
-                val grants = ArrayList<CollarGrant>()
-                try {
-                    for (i in 0 until array.length()) {
-                        val item = array.getJSONObject(i)
-                        val id = item.getString("id")
-                        require(id.matches(Regex("^[0-9a-fA-F]{16}$")))
-                        val raw = Base64.getDecoder().decode(item.getString("authKey"))
-                        try { grants.add(CollarGrant(id, item.getString("title"), null, raw)) }
-                        catch (e: Exception) { raw.fill(0); throw e }
-                    }
-                    require(grants.map { it.id }.toSet().size == grants.size)
-                    pending = grants
-                    grants
-                } catch (_: Exception) {
-                    grants.forEach { it.close() }
-                    throw OperationFailure("The account returned invalid tracker grants", "AUTH_INVALID_GRANT")
-                }
+                AccountInventoryCodec.decode(result).also { pending = it }
             }
             pending = emptyList()
             return delivered

@@ -65,7 +65,7 @@ class ReadmeDemoFixtureTest {
 
         val repo = DogRepository(store, DogPhotoStore(context))
         repo.addAuthorised(publicSyntheticItems.mapIndexed { index, (id, name) ->
-            CollarGrant(id, name, null, ByteArray(16) { byte -> (byte + index * 32).toByte() })
+            CollarGrant(id, name, null, ByteArray(16) { byte -> (byte + index * 32).toByte() }, AccountTrackerRole.OWNER)
         })
         val profiles = repo.profiles()
         assertEquals(setOf("Keys", "Wallet", "Luggage"), profiles.map { it.name }.toSet())
@@ -110,7 +110,7 @@ class ReadmeDemoFixtureTest {
             val points = (1L..3L).map { index ->
                 TileHistoryPoint(keyLat + index * 0.0001, keyLng + index * 0.0001, now - index * 60 * 60_000L)
             }
-            val snapshot = TileHistorySnapshot(now - TileHistoryCodec.QUERY_WINDOW_MS, now, now,
+            val snapshot = TileHistorySnapshot(now - TileHistoryRange.LAST_24_HOURS.windowMs, now, now,
                 points, false)
             writeDemoCache(context, JSONObject().put(cacheKey, TileHistoryCodec.encode(snapshot)),
                 "tile-network-history-v1", "tile-network-history.v1", "TileDogs:tile-network-history:v1", 256_033)

@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "main" / "python"))
 import network_map as m
+import owner_account as owner
+from tracker_device_info import extract_device_info
 
 
 class NetworkMapTests(unittest.TestCase):
@@ -111,7 +113,7 @@ class NetworkMapTests(unittest.TestCase):
             self.assertEqual(resumed["status"],"ok")
             self.assertEqual(calls,[("get","tiles/tile_states"),("get","tiles/"+self.id)])
 
-    def _session_fixture(self, provider_expiry, *, max_age=None, cookie_expiry=None, reject=None, revoke_cookie=False):
+    def _session_fixture(self, provider_expiry, *, max_age=None, cookie_expiry=None, reject=None, revoke_cookie=False, subject=None):
         """Fake service responses with the actual aiohttp HTTPS cookie jar.
         No network connection or actual account data.
         """
@@ -150,7 +152,7 @@ class NetworkMapTests(unittest.TestCase):
                     if max_age is not None: cookie["session"]["max-age"] = str(max_age)
                     if cookie_expiry is not None: cookie["session"]["expires"] = formatdate(cookie_expiry / 1_000, usegmt=True)
                     inner.cookie_jar.update_cookies(cookie, response_url=m.URL(url))
-                    return Response({"session_expiration_timestamp": provider_expiry})
+                    return Response({"session_expiration_timestamp": provider_expiry, **({"user":{"user_uuid":subject}} if subject else {})})
                 if reject == endpoint: return Response({}, status=401)
                 assert inner.cookie_jar.filter_cookies(m.URL(url))["session"].value == "fictional"
                 if endpoint == "tiles/tile_states": return Response([{"tile_id": id_}])
@@ -178,6 +180,29 @@ class NetworkMapTests(unittest.TestCase):
             self.assertEqual(resumed["status"], "ok")
             self.assertEqual(resumed["session"]["expiresAt"], provider_expiry)
             self.assertEqual(calls, [("get", "tiles/tile_states"), ("get", "tiles/" + self.id)])
+
+    def test_metadata_is_retrieved_only_with_proven_owner_and_no_extra_reads(self):
+        subject="00000000-0000-4000-8000-000000000001"
+        other="00000000-0000-4000-8000-000000000002"
+        self.obj.update({"owner_user_uuid":subject,"product":"TILE_PRO","visible":True})
+        provider_expiry=self.now+86_400_000
+        calls, fixture=self._session_fixture(provider_expiry,subject=subject)
+        with patch.object(m.aiohttp,"ClientSession",side_effect=lambda **_:fixture()), patch.object(m.aiohttp,"TCPConnector"), patch.object(m,"_now",return_value=self.now):
+            fresh=asyncio.run(m._fetch([self.id],None,"synthetic@example.invalid","fictional",True))
+            self.assertEqual(fresh["deviceInfos"][0]["deviceInfo"]["model"],"Tile Pro")
+            self.assertNotIn(subject,json.dumps(fresh))
+            session=json.loads(json.dumps(fresh["session"]))
+            self.assertIn("ownerSubjectDigest",session)
+            calls.clear()
+            resumed=asyncio.run(m._fetch([self.id],session,"","",True))
+            self.assertEqual(resumed["deviceInfos"],fresh["deviceInfos"])
+            self.assertEqual(calls,[("get","tiles/tile_states"),("get","tiles/"+self.id)])
+            calls.clear()
+            self.obj["owner_user_uuid"]=other
+            changed=asyncio.run(m._fetch([self.id],session,"","",True))
+            self.assertEqual(changed["deviceInfos"],[])
+            self.assertTrue(changed["reports"])  # existing Map compatibility unchanged
+            self.assertEqual(calls,[("get","tiles/tile_states"),("get","tiles/"+self.id)])
 
     def test_earlier_cookie_expires_is_preserved(self):
         provider_expiry = self.now + 30 * 24 * 60 * 60 * 1000
@@ -292,7 +317,7 @@ class LocationHistoryTests(unittest.TestCase):
         return {"tile_uuid": tile or self.id, "location_timestamp": at,
                 "latitude": lat, "longitude": lon, "reporter": "discard"}
 
-    def service(self, rows, *, status=200, code=0, states=None, delete_cookie=False, huge=False):
+    def service(self, rows, *, status=200, code=0, states=None, delete_cookie=False, huge=False, complete="Y"):
         owner = self
         class Response:
             def __init__(self, result, result_code=0, status=200, huge=False):
@@ -329,17 +354,19 @@ class LocationHistoryTests(unittest.TestCase):
                     return Response(states if states is not None else [{"tile_id": owner.id}, {"tile_id": owner.other}])
                 if endpoint == "tiles/location/history/" + owner.id:
                     if delete_cookie: self.cookie_jar.clear()
-                    return Response({"complete_history": "synthetic", "location_updates": rows}, code, status, huge)
+                    return Response({"complete_history": complete, "location_updates": rows}, code, status, huge)
                 raise AssertionError("Unexpected request")
         return Session
 
-    def fetch(self, rows, **kwargs):
+    def fetch(self, rows, *, start=None, end=None, **kwargs):
         prior = kwargs.pop("prior", self.session)
         service = self.service(rows, **kwargs)
+        start = self.start if start is None else start
+        end = self.now if end is None else end
         with patch.object(m.aiohttp, "ClientSession", side_effect=lambda **_: service()), patch.object(m.aiohttp, "TCPConnector"), patch.object(m, "_now", return_value=self.now):
             return json.loads(m.refresh_location_history(self.id, json.dumps(prior) if prior is not None else "",
                               "synthetic@example.invalid" if prior is None else "",
-                              "fictional" if prior is None else "", True, self.start, self.now))
+                              "fictional" if prior is None else "", True, start, end))
 
     def test_explicit_owned_history_uses_only_inventory_and_one_read(self):
         result = self.fetch([self.point(self.now - 30_000), self.point(self.now - 60_000),
@@ -352,12 +379,64 @@ class LocationHistoryTests(unittest.TestCase):
             {"id": self.id, "latitude": .2, "longitude": .4, "reportedAt": self.now - 30_000},
             {"id": self.id, "latitude": .2, "longitude": .4, "reportedAt": self.now - 60_000}])
         self.assertFalse(result["truncated"])
+        self.assertEqual(result["providerPoints"], 2)
+        self.assertTrue(result["providerComplete"])
         self.assertEqual(result["session"], self.session)
         self.assertEqual(self.calls, [
             ("get", "tiles/tile_states", None),
             ("get", "tiles/location/history/" + self.id,
              {"aggregation": "False", "start_ts": self.start, "end_ts": self.now})])
         self.assertNotIn("discard", json.dumps(result))
+
+    def test_history_accepts_24h_7d_and_30d_request_windows(self):
+        for window in (86_400_000, 7 * 86_400_000, 30 * 86_400_000):
+            self.calls.clear()
+            start = self.now - window
+            result = self.fetch([self.point(start + 1), self.point(self.now - 1)],
+                                start=start, end=self.now)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["rangeStart"], start)
+            self.assertEqual(result["rangeEnd"], self.now)
+            self.assertEqual([row["reportedAt"] for row in result["history"]],
+                             [self.now - 1, start + 1])
+            self.assertEqual(self.calls, [
+                ("get", "tiles/tile_states", None),
+                ("get", "tiles/location/history/" + self.id,
+                 {"aggregation": "False", "start_ts": start, "end_ts": self.now})])
+
+    def test_history_filters_outside_requested_wider_window(self):
+        start = self.now - 30 * 86_400_000
+        result = self.fetch([
+            self.point(start - 1),
+            self.point(start),
+            self.point(self.now - 29 * 86_400_000),
+            self.point(self.now),
+            self.point(self.now + 1),
+        ], start=start, end=self.now)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([row["reportedAt"] for row in result["history"]],
+                         [self.now, self.now - 29 * 86_400_000, start])
+        self.assertEqual((result["providerPoints"], result["truncated"]), (3, False))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_history_reports_provider_count_and_partial_completion_honestly(self):
+        points = [self.point(self.now - n) for n in range(130, 0, -1)]
+        truncated = self.fetch(points + points)
+        self.assertTrue(truncated["truncated"])
+        self.assertEqual(truncated["providerPoints"], 130)
+        self.assertEqual(len(truncated["history"]), 128)
+        self.assertTrue(truncated["providerComplete"])
+        partial = self.fetch([self.point(self.now - 1)], complete="N")
+        self.assertEqual(partial["status"], "ok")
+        self.assertEqual(partial["history"][0]["reportedAt"], self.now - 1)
+        self.assertFalse(partial["providerComplete"])
+        unknown = self.fetch([self.point(self.now - 1)], complete="synthetic")
+        self.assertIsNone(unknown["providerComplete"])
+        empty_partial = self.fetch([], complete="N")
+        self.assertEqual(empty_partial["status"], "ok")
+        self.assertEqual(empty_partial["history"], [])
+        self.assertEqual(empty_partial["providerPoints"], 0)
+        self.assertFalse(empty_partial["providerComplete"])
 
     def test_unowned_selection_stops_after_authenticated_membership(self):
         result = self.fetch([self.point(self.now - 1)], states=[{"tile_id": self.other}])
@@ -435,10 +514,12 @@ class LocationHistoryTests(unittest.TestCase):
         self.assertNotIn("session", result)
 
     def test_history_current_window_and_exact_id_validate_before_network(self):
+        month = 30 * 86_400_000
         invalid = [
-            (self.id, self.start - 1, self.now),
+            (self.id, self.now - month - 1, self.now),
             (self.id, self.start, self.now + 60_001),
             (self.id, self.start - 120_000, self.now - 120_000),
+            (self.id, self.now - month, self.now + 1),
             (self.id, True, self.now),
             (self.id, float(self.start), self.now),
             (self.id, self.start, self.start),
@@ -465,6 +546,67 @@ class LocationHistoryTests(unittest.TestCase):
         self.assertEqual(self.calls[2], ("get", "tiles/tile_states", None))
         self.assertEqual(self.calls[3][1], "tiles/location/history/" + self.id)
         self.assertNotIn("synthetic@example.invalid", json.dumps(result))
+
+NOW = 1_800_000_000_000
+ID = "0011223344556677"
+SUBJECT = "00000000-0000-4000-8000-000000000001"
+OTHER = "00000000-0000-4000-8000-000000000002"
+CLIENT = "00000000-0000-4000-8000-000000000003"
+DETAIL = dict(tile_uuid=ID, tile_type="TILE", owner_user_uuid=SUBJECT,
+              name="Synthetic tracker", product="TILE_PRO", archetype="KEYS",
+              hw_version="01.02", firmware_version="12.3.4",
+              visible=False, is_dead=True, metadata={"battery_replaced_at": "1700000000000"},
+              last_tile_state={"tile_uuid": ID, "is_lost": True, "lost_timestamp": NOW - 1},
+              auth_key="discard", serial_number="discard", latitude=1.2)
+
+
+class DeviceInfoTests(unittest.TestCase):
+    def test_exact_safe_fields_and_optional_date(self):
+        info = extract_device_info(DETAIL,NOW,ID)
+        self.assertEqual(info, dict(fetchedAt=NOW,model="Tile Pro",family="Keys",hardware="01.02",
+                                   firmware="12.3.4",batteryReplacedAt=1_700_000_000_000,
+                                   lost=True,lostAt=NOW-1,hidden=True,inactive=True))
+        self.assertNotIn("discard", json.dumps(info))
+        self.assertNotIn(SUBJECT,json.dumps(info))
+
+    def test_unknown_or_malformed_values_do_not_infer_model_or_state(self):
+        self.assertIsNone(extract_device_info(dict(product="DUTCH1", archetype=ID,
+            hw_version=ID, firmware_version=5, visible=1, is_dead="false",
+            metadata={"battery_replaced_at":"1700000000"}, last_tile_state=None),NOW,ID))
+        obj = dict(DETAIL, product="DUTCH1", archetype="WALLET", is_lost=False)
+        info = extract_device_info(obj,NOW,ID)
+        self.assertNotIn("model",info)
+        self.assertEqual(info["family"],"Wallet")
+        self.assertNotIn("lost",info)
+        self.assertNotIn("lostAt",info)
+        obj = dict(DETAIL,last_tile_state={"tile_uuid":"ffffffffffffffff","is_lost":True})
+        self.assertNotIn("lost",extract_device_info(obj,NOW,ID))
+
+    def test_only_verified_owner_inventory_or_map(self):
+        row = owner.inventory_row(ID,[ID],SUBJECT,DETAIL)
+        self.assertEqual(row["deviceInfo"]["model"], "Tile Pro")
+        self.assertNotIn("deviceInfo", owner.inventory_row(ID,[ID],OTHER,DETAIL))
+        self.assertNotIn("deviceInfo", owner.inventory_row(ID,[ID],None,DETAIL))
+        digest = m.owner_subject_digest(SUBJECT,CLIENT)
+        row = m.parse_device_info(ID,DETAIL,NOW,[ID],CLIENT,digest)
+        self.assertEqual(row["deviceInfo"]["model"],"Tile Pro")
+        self.assertNotIn(SUBJECT,json.dumps(row))
+        for subject in (OTHER,None):
+            self.assertIsNone(m.parse_device_info(ID,DETAIL,NOW,[ID],CLIENT,
+                                                        m.owner_subject_digest(subject,CLIENT)))
+        self.assertIsNone(m.parse_device_info(ID,DETAIL,NOW,[],CLIENT,digest))
+        self.assertIsNone(m.parse_device_info(ID,dict(DETAIL,owned=False),NOW,[ID],CLIENT,digest))
+
+    def test_old_session_still_valid_new_digest_session_bound(self):
+        legacy={"clientUuid":CLIENT,"cookie":"session=synthetic","expiresAt":NOW+1}
+        self.assertEqual(m.parse_session(legacy,NOW),legacy)
+        digest=m.owner_subject_digest(SUBJECT,CLIENT)
+        self.assertEqual(len(digest),64)
+        self.assertNotIn(SUBJECT,digest)
+        self.assertNotEqual(digest,m.owner_subject_digest(SUBJECT,OTHER))
+        expanded=dict(legacy,ownerSubjectDigest=digest)
+        self.assertEqual(m.parse_session(expanded,NOW),expanded)
+        self.assertEqual(m.parse_session(dict(legacy,ownerSubjectDigest=SUBJECT),NOW),legacy)
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
     private var resumedForPresence=false
+    private var restoringActivity=false
     private val presenceHandler = Handler(Looper.getMainLooper())
     private val presence = object : Runnable {
         override fun run() {
@@ -48,9 +49,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumedForPresence=true
         model.refreshPermissionState()
-        model.startPresence()
+        model.startPresence(boostOnEntry=!restoringActivity)
+        restoringActivity=false
+        model.reconcileAlerts()
         presenceHandler.removeCallbacks(presence)
-        presenceHandler.post(presence)
+        // A normal foreground entry checks immediately. The coordinator
+        // still coalesces any concurrent load/navigation eligibility check.
+        refreshNearbyIfAllowed()
+        presenceHandler.postDelayed(presence,ForegroundPresencePolicy.TICK_MS)
     }
     override fun onPause() {
         resumedForPresence=false
@@ -58,11 +64,11 @@ class MainActivity : ComponentActivity() {
         model.cancelScan()
         super.onPause()
     }
-    private fun refreshNearbyIfAllowed() {
+    private fun refreshNearbyIfAllowed(force:Boolean=false) {
         if(!resumedForPresence)return
         if (granted(Manifest.permission.BLUETOOTH_SCAN) && granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             model.startPresence()
-            model.scan()
+            model.scan(force)
         } else {
             model.refreshPermissionState()
             model.cancelScan()
@@ -77,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        restoringActivity=savedInstanceState!=null
         photoDog=savedInstanceState?.getString("photoDog")
         setContent {
             DogsAppearanceTheme {
@@ -87,19 +94,23 @@ class MainActivity : ComponentActivity() {
                     updateAvailable = updates.bannerOffer,
                     downloadUpdate = updates::downloadFromBanner,
                     dismissUpdate = updates::dismissBanner,
+                    alertAction = { dog,kind,enable ->
+                        if(!enable)model.setTrackerAlert(dog,kind,false)
+                        else withAlertPermissions(kind){model.setTrackerAlert(dog,kind,true)}
+                    },
                     secure = { secure ->
                         if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     },
-                    scan = { withNearbyPermissions { model.scan() } },
-                    refreshIfAllowed = { refreshNearbyIfAllowed() },
+                    scan = { withNearbyPermissions { model.scan(force=true) } },
+                    refreshIfAllowed = { force -> refreshNearbyIfAllowed(force) },
                     operate = { dog, action ->
                         if(granted(Manifest.permission.BLUETOOTH_SCAN)&&granted(Manifest.permission.BLUETOOTH_CONNECT))
                             model.operate(dog,action)
                         else withNearbyPermissions { model.scan(); model.message="Nearby access granted. Tap Ring or Stop again." }
                     },
                     pickPhoto = { id -> photoDog=id;photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    afterSetup = { withNearbyPermissions { model.scan() } },
+                    afterSetup = { withNearbyPermissions { model.scan(force=true) } },
                     copyDiagnostics = {
                         val clipboard = getSystemService(ClipboardManager::class.java)
                         clipboard?.setPrimaryClip(ClipData.newPlainText("Tag Finder diagnostics", it))
@@ -110,6 +121,10 @@ class MainActivity : ComponentActivity() {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, it)
                         }, "Share redacted diagnostics"))
+                    },
+                    shareOwnerCard = { note ->
+                        try { startActivity(OwnerCardShare.chooser(this, note)) }
+                        catch (_: Exception) { model.message = "Couldn't open the share sheet." }
                     },
                     enableBluetooth = {
                         withNearbyPermissions {
@@ -148,6 +163,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    private fun withAlertPermissions(kind:AlertKind,action:()->Unit){
+        val required=if(kind==AlertKind.REPORT||kind==AlertKind.BATTERY) listOf(Manifest.permission.POST_NOTIFICATIONS)
+            else listOf(Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.POST_NOTIFICATIONS)
+        val absent=required.filterNot(::granted)
+        if(absent.isEmpty()){action();return}
+        permissionAction={
+            if(required.all(::granted))action()
+            else model.message=if(kind==AlertKind.REPORT||kind==AlertKind.BATTERY)
+                "Allow notifications to enable this alert." else "Allow notifications and required Nearby access to enable this alert."
+        }
+        permissionLauncher.launch(absent.toTypedArray())
+    }
     private fun withNearbyPermissions(action: () -> Unit) {
         val required = listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         val absent = required.filterNot(::granted)

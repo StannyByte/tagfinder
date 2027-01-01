@@ -29,6 +29,37 @@ class TrackerPresenceTest {
         at = 24_000; assertNull(policy.begin(true,true))
         at = 30_001; assertNotNull(policy.begin(true,true))
     }
+    @Test fun explicitRefreshWaitsForSafeStartAndCoalescesRepeatedRequests() {
+        var at = 0L
+        val policy = ForegroundPresencePolicy { at }
+        val request = ForegroundRefreshRequest { at }
+        assertEquals(ForegroundPresencePolicy.Plan.BOOST,policy.begin(true,false))
+        at = 2_000; request.request()
+        assertTrue(request.pending())
+        assertNull(policy.begin(request.pending(),false))
+        at = 8_000
+        assertEquals(ForegroundPresencePolicy.Plan.BOOST,policy.begin(request.pending(),false))
+        request.clear()
+        assertFalse(request.pending())
+        at = 16_000; request.request()
+        assertNotNull(policy.begin(request.pending(),false))
+        request.clear()
+        at = 24_000; request.request()
+        assertNull(policy.begin(request.pending(),false))
+        at = 30_001
+        assertNotNull(policy.begin(request.pending(),false))
+    }
+    @Test fun refreshTimesOutAndCanBeClearedWhenLeavingForeground() {
+        var at = 10_000L
+        val request = ForegroundRefreshRequest { at }
+        request.request()
+        at += 34_999;request.request()
+        assertTrue(request.pending())
+        at += 1
+        assertFalse(request.pending())
+        request.request();assertTrue(request.pending())
+        request.clear();assertFalse(request.pending())
+    }
     @Test fun shortActivePulseReplacesLongBalancedWhileTrackersAreObserved() {
         var at = 0L
         val policy = ForegroundPresencePolicy { at }

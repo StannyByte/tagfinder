@@ -1,6 +1,6 @@
 """Synthetic-only Tile GATT fixture for Android Emulator Netsim.
 
-No real collar credentials, host-controller transports, authentication services, or audio.
+No real tracker credentials, host-controller transports, authentication services, or audio.
 The fixture models the Android client's expected response MIC semantics; this is NOT
 evidence of an actual Tile's undocumented inbound MIC behaviour.
 """
@@ -37,7 +37,7 @@ CASES = ("normal", "drop-ring-ack", "corrupt-stop-mic", "refuse-stop", "disconne
 
 def event(name: str, **fields: object) -> None:
     print(json.dumps({
-        "synthetic": True, "fixture": "sim-collar-01",
+        "synthetic": True, "fixture": "sim-tracker-01",
         "utc": datetime.now(timezone.utc).isoformat(),
         "event": name, **fields,
     }), flush=True)
@@ -53,6 +53,16 @@ def directional_mic(key: bytes, nonce: int, direction: int, message: bytes) -> b
 
 def connectionless(token: bytes, code: int, data: bytes = b"") -> bytes:
     return b"\x00" + token + bytes((code,)) + data
+
+def tps_crc16(data: bytes) -> int:
+    """Synthetic TPS block CRC (reflected 0x8408, zero init, no final xor)."""
+    crc = 0
+    for byte in data:
+        value = (byte ^ crc) & 0xFF
+        for _ in range(8):
+            value = ((value >> 1) ^ 0x8408) if (value & 1) else (value >> 1)
+        crc = ((crc >> 8) ^ value) & 0xFFFF
+    return crc
 
 @dataclass
 class Session:
@@ -72,7 +82,7 @@ class SyntheticCollar:
     def __init__(
         self, case: str = "normal", random_bytes: Callable[[int], bytes] = secrets.token_bytes,
         *, timed_song: bool = False, simulate_timer: bool = False,
-        tka_mode: str = "off", tka_checks: int = 1,
+        tka_mode: str = "off", tka_checks: int = 1, tps_song: bool = False,
     ):
         if case not in CASES:
             raise ValueError("Unknown test case")
@@ -87,6 +97,11 @@ class SyntheticCollar:
         self.random_bytes = random_bytes
         self.timed_song = timed_song
         self.simulate_timer = simulate_timer
+        self.tps_song = tps_song
+        self.tps_total = 0
+        self.tps_done = 0
+        self.tps_blocks = 0
+        self.tps_buffer = bytearray()
         self.sessions: dict[int, Session] = {}
         self.ringing = False
         self.rings = 0
@@ -125,8 +140,16 @@ class SyntheticCollar:
         return bytes([session.cid]) + data + tag
 
     def ready_message(self) -> bytes:
-        # Preserve historical default fixture exactly; TKA mode uses the full
-        # documented READY capability layout (MPS, features, broadcast nonce).
+        # Preserve historical default fixture exactly; TKA/TPS modes use the
+        # full documented READY capability layout (MPS, features, broadcast nonce).
+        if self.tps_song:
+            payload = bytearray(10 if self.timed_song else 8)
+            payload[0] = 0x13
+            payload[1] = 0x08  # ordinary Song
+            payload[3] = 0x02  # TPS
+            if self.timed_song:
+                payload[9] = 0x02
+            return b"\x01" + bytes(payload)
         if self.tka_mode == "off":
             return TIMED_READY if self.timed_song else LEGACY_READY
         payload = bytearray(10 if self.timed_song else 8)
@@ -196,6 +219,10 @@ class SyntheticCollar:
             raise FixtureError("unknown channel or malformed frame")
         message, tag = data[1:-4], data[-4:]
         if not hmac.compare_digest(tag, directional_mic(session.key, session.rx + 1, 1, message)):
+            found = next((n for n in range(1, 32)
+                          if hmac.compare_digest(tag, directional_mic(session.key, n, 1, message))), None)
+            event("BAD_CLIENT_MIC", expected=session.rx + 1, found=found,
+                  prefix=message[:2].hex())
             raise FixtureError("invalid client MIC")
         session.rx += 1
         if message == b"\x12\x13" and not session.ready:
@@ -204,6 +231,34 @@ class SyntheticCollar:
             return self.response(session, self.ready_message())
         if not session.ready:
             raise FixtureError("channel not ready")
+        if self.tps_song and len(message) >= 5 and message[:3] == b"\x05\x04\x01":
+            self.tps_total = message[3] | (message[4] << 8)
+            self.tps_done = 0
+            self.tps_blocks = 0
+            self.tps_buffer = bytearray()
+            event("TPS_PROGRAM_READY", total_bytes=self.tps_total, block_size=64)
+            return self.response(session, b"\x07\x04\x40\x00")
+        if self.tps_song and len(message) >= 2 and message[:2] == b"\x05\x05" and self.tps_total:
+            self.tps_buffer.extend(message[2:])
+            block_len = min(64, self.tps_total - self.tps_done)
+            expected = block_len + 2
+            if len(self.tps_buffer) > expected:
+                raise FixtureError("TPS block overflow")
+            if len(self.tps_buffer) < expected:
+                return None
+            block = bytes(self.tps_buffer[:block_len])
+            declared = self.tps_buffer[block_len] | (self.tps_buffer[block_len + 1] << 8)
+            if tps_crc16(block) != declared:
+                event("TPS_CRC_FAILED", block=self.tps_blocks)
+                return self.response(session, b"\x07\x20\x0a")
+            self.tps_done += block_len
+            self.tps_blocks += 1
+            self.tps_buffer = bytearray()
+            if self.tps_done >= self.tps_total:
+                event("TPS_COMPLETE", blocks=self.tps_blocks, total_bytes=self.tps_done)
+                return self.response(session, b"\x07\x06")
+            event("TPS_BLOCK_OK", block=self.tps_blocks, done=self.tps_done)
+            return self.response(session, b"\x07\x05")
         if message == b"\x08\x03":
             if not session.tka_pending or session.tka_faulted:
                 raise FixtureError("unsolicited or invalid TKA acknowledgement")
@@ -335,7 +390,8 @@ def install_gatt(device, collar: SyntheticCollar) -> None:
             collar.disconnected(connection.handle)
 
 async def serve(port: int, case: str, identity_version: int, *, timed_song: bool = False,
-                simulate_timer: bool = False, tka_mode: str = "off", tka_checks: int = 1) -> None:
+                simulate_timer: bool = False, tka_mode: str = "off", tka_checks: int = 1,
+                tps_song: bool = False) -> None:
     from bumble.device import Device
     from bumble.hci import Address
     from bumble.transport import open_transport
@@ -348,7 +404,8 @@ async def serve(port: int, case: str, identity_version: int, *, timed_song: bool
           timed_song=timed_song, simulate_timer=simulate_timer)
     async with await open_transport(transport) as hci_transport:
         device = Device.with_hci(FIXTURE_NAME, Address(FIXTURE_ADDRESS if identity_version == 0 else PRIVATE_FIXTURE_ADDRESS), hci_transport.source, hci_transport.sink)
-        collar = SyntheticCollar(case, timed_song=timed_song, simulate_timer=simulate_timer, tka_mode=tka_mode, tka_checks=tka_checks)
+        collar = SyntheticCollar(case, timed_song=timed_song, simulate_timer=simulate_timer,
+            tka_mode=tka_mode, tka_checks=tka_checks, tps_song=tps_song)
         install_gatt(device, collar)
         await device.power_on()
         await device.start_advertising(auto_restart=True, advertising_data=adv_data(identity_version), scan_response_data=scan_response_data(), advertising_interval_min=80, advertising_interval_max=100)
@@ -368,13 +425,15 @@ def main() -> None:
     parser.add_argument("--simulate-timer", action="store_true", help="simulate automatic song expiry; requires --timed-song")
     parser.add_argument("--tka-mode", choices=TKA_MODES, default="off", help="synthetic unsolicited heartbeat/fault or interleaving mode")
     parser.add_argument("--tka-checks", type=int, choices=(1, 2, 3), default=1, help="maximum scheduled checks at 5/10/15 seconds")
+    parser.add_argument("--tps-song", action="store_true", help="advertise TPS and simulate official song-programming replies for synthetic bytes")
     args = parser.parse_args()
     if args.simulate_timer and not args.timed_song:
         parser.error("--simulate-timer requires --timed-song")
     # No HCI snoop logs or packet bytes; only synthetic event outcomes.
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     asyncio.run(serve(args.port, args.case, args.identity_version, timed_song=args.timed_song,
-                      simulate_timer=args.simulate_timer, tka_mode=args.tka_mode, tka_checks=args.tka_checks))
+                      simulate_timer=args.simulate_timer, tka_mode=args.tka_mode,
+                      tka_checks=args.tka_checks, tps_song=args.tps_song))
 
 if __name__ == "__main__":
     main()

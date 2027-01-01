@@ -64,6 +64,7 @@ class BluetoothTransport(
             Context.RECEIVER_EXPORTED)
     }
 
+    internal fun nearbyRadioEnabled()=runCatching{manager?.adapter?.isEnabled==true}.getOrDefault(false)
     fun invalidateGrants() { cachedResolver = null; recentDevices.clear() }
     override fun close() {
         readyAuthority.set(false)
@@ -129,6 +130,26 @@ class BluetoothTransport(
         return seen.values.toList()
     }
 
+    /** Passive, selected-only search: resolve against *all* enrolled grants
+     * (so ambiguous identities never become unique by narrowing the list).
+     * No connection, cache update, permission prompt, command or sighting write. */
+    internal suspend fun observeNearby(collars:List<EnrolledCollar>,selected:EnrolledCollar,
+                                      timeoutMs:Long,lowLatency:Boolean,onSample:(NearbySample)->Unit):Boolean {
+        val resolver=resolverFor(collars.map{it.grant})
+        var matched=false
+        runScan(timeoutMs,lowLatency){result->
+            val nanos=result.timestampNanos
+            if(nanos>0 && result.rssi in -127..-1 &&
+                SystemClock.elapsedRealtimeNanos()-nanos in 0..NearbyMeter.FRESH_MS*1_000_000L &&
+                resolver.resolve(result.device.address,result.scanRecord?.getServiceData(ParcelUuid(TILE_SERVICE)))?.id==selected.grant.id) {
+                matched=true
+                onSample(NearbySample(result.rssi,nanos/1_000_000L,NearbySignalSource.OWNED_ADVERT))
+            }
+            false // collect every sample until this bounded pass ends
+        }
+        return matched
+    }
+
     private suspend fun find(grant: CollarGrant, action: RingAction): Found? {
         val adapter = manager?.adapter ?: throw OperationFailure("Bluetooth unavailable", "BT_UNAVAILABLE")
         if (!adapter.isEnabled) { recentDevices.clear(); throw OperationFailure("Turn Bluetooth on", "BT_OFF") }
@@ -184,6 +205,8 @@ class BluetoothTransport(
      */
     internal suspend fun prepareOwned(
         grant: CollarGrant,
+        reversePressArm:ReversePressTestArm?=null,
+        readyAssignment:ReadyAssignment?=null,
         progress: (ConnectionPhase) -> Unit,
     ): PreparedTrackerLink? {
         val adapter=manager?.adapter ?: return null
@@ -208,6 +231,15 @@ class BluetoothTransport(
             opened.attachForegroundTkaLease(ForegroundTkaLease(authenticatedAt,SystemClock::elapsedRealtime){
                 readyAuthority.permits(foregroundGeneration)
             })
+            // The arm is ephemeral, bound to the exact assignment supplied
+            // by the caller and a successful current owner's SRES/READY.
+            // It cannot extend the foreground lease or start background work.
+            reversePressArm?.takeIf{it.assignment==readyAssignment&&it.canObserve(it.assignment)}?.let{arm->
+                opened.attachReversePressArm(arm.assignment,arm){
+                    readyAuthority.permits(foregroundGeneration)&&
+                        SystemClock.elapsedRealtime()-authenticatedAt in 0 until ForegroundReadyPool.LEASE_MS
+                }
+            }
             val prepared=PreparedSongChannel(grant.id,found,connection,opened,
                 authenticatedAt, System.currentTimeMillis())
             if(!prepared.usable)throw OperationFailure("Tracker did not remain ready","READY_INVALIDATED")
@@ -234,9 +266,9 @@ class BluetoothTransport(
         beforePlay:suspend ()->Unit,markPossiblySent:()->Unit,
         readyBeforeWrite:()->Boolean={true},
     ):RetainedRingStart {
-        // Reject incompatible selected sound before safety journaling or PLAY.
-        RingSoundPolicy.requireCompatible(settings.sound,session.ordinarySongSupported,session.timedSongSupported)
-        val hardwareSeconds=settings.durationSeconds.takeIf{session.timedSongSupported&&!settings.sound.builtInBeep}
+        // Ring always uses the Tile's installed Find tone; only timed-stop
+        // capability changes the payload, never the selected tone.
+        val hardwareSeconds=settings.durationSeconds.takeIf{session.timedSongSupported}
         if(remaining()<=0L)
             throw OperationFailure("Tracker connection timed out before ringing","TIMEOUT_AUTHENTICATING")
         beforePlay()
@@ -251,7 +283,7 @@ class BluetoothTransport(
         progress(ConnectionPhase.SENDING)
         markPossiblySent()
         val issue:OperationFailure?=try {
-            withTimeout(RingSoundPolicy.acknowledgementLimit(settings,remaining())){session.command(RingAction.RING,settings,retain=true)}
+            withTimeout(remaining()){session.command(RingAction.RING,settings,retain=true)}
             null
         }catch(_:TimeoutCancellationException){
             OperationFailure("Ring command not confirmed","TIMEOUT_SENDING")
@@ -283,15 +315,20 @@ class BluetoothTransport(
         private val connection:GattSession,private val session:TileSession,
         private val authenticatedAt:Long,
         private val ownerObservedAt:Long,
-    ):PreparedTrackerLink {
+    ):PreparedTrackerLink, TpsSongProgrammableLink {
         private val protocolMutex=Mutex()
         private var claimed=false
         private var closed=false
         private var transferred=false
         private var protocolInvalidated=false
         private var handoffRequested=false
-        override fun requestHandoff(){handoffRequested=true}
+        override fun requestHandoff(){handoffRequested=true;session.disableReverseDelivery()}
         override val observation:AuthenticatedObservation get()=found.observed(ownerObservedAt)
+        override suspend fun nearbySignal():NearbySample? = protocolMutex.withLock {
+            if(!usable||handoffRequested||!stillReady())return@withLock null
+            val sample=connection.nearbySignal()
+            sample?.takeIf{usable&&!handoffRequested}
+        }
         private fun connectedInLease()=connection.connected && !protocolInvalidated &&
             SystemClock.elapsedRealtime()-authenticatedAt in 0 until ForegroundReadyPool.LEASE_MS &&
             runCatching{manager?.adapter?.isEnabled==true}.getOrDefault(false)
@@ -330,6 +367,7 @@ class BluetoothTransport(
                                   progress:(ConnectionPhase)->Unit):RetainedRingStart? = protocolMutex.withLock {
             if(!usable||!stillReady()){close();return@withLock null}
             claimed=true
+            session.disableReverseDelivery()
             val until=SystemClock.elapsedRealtime()+9_000L
             try {
                 val result=playAuthenticated(ownerId,found,connection,session,ownerObservedAt,settings,
@@ -346,10 +384,62 @@ class BluetoothTransport(
                 return@withLock SessionStopOutcome(false,false,OperationFailure("Ready connection lost","STOP_LINK_LOST"))
             }
             claimed=true
+            session.disableReverseDelivery()
             val link=HeldSongChannel(connection,session){recentDevices.invalidate(ownerId)}
             transferred=true
             try {link.stop()}
             finally {link.close();close()}
+        }
+
+        /** Writes one owner-generated TPS song with no retry: any failure after
+         * a block frame could have been sent is terminal and closes the link. */
+        override suspend fun programTpsSong(
+            input:TpsSongGateInput,asset:ByteArray,now:()->Long,
+        ):TpsSongAction = protocolMutex.withLock {
+            var program:TpsSongProgrammer?=null
+            try {
+                if(!TpsSongIntegration.ENABLED)
+                    return@withLock TpsSongAction.Failed(TpsSongFailure.PROGRAMMING_DISABLED)
+                if(!usable||!stillReady())
+                    return@withLock TpsSongAction.Failed(TpsSongFailure.LINK_LOST)
+                val start=TpsSongProgrammer.start(
+                    input.copy(ready=session.tpsSongReadyEvidence()),asset,now())
+                if(start is TpsSongStart.Rejected)
+                    return@withLock TpsSongAction.Failed(TpsSongFailure.GATE_DENIED,gateFailure=start.failure)
+                start as TpsSongStart.Accepted
+                claimed=true
+                session.disableReverseDelivery()
+                program=start.session
+                var action:TpsSongAction=start.first
+                while(true){
+                    val next=when(val current=action){
+                        is TpsSongAction.SendBegin ->
+                            program.onReply(session.tpsSongExchange(current.message),now())
+                        is TpsSongAction.SendBlock -> {
+                            for(index in 0 until current.messages.size-1){
+                                session.tpsSongWriteOnly(current.messages[index])
+                                delay(TpsSongIntegration.CHUNK_PACING_MS)
+                            }
+                            program.onReply(session.tpsSongExchange(current.messages.last()),now())
+                        }
+                        TpsSongAction.AwaitProgramComplete ->
+                            program.onReply(session.tpsSongAwaitReply(),now())
+                        is TpsSongAction.Complete,is TpsSongAction.Failed ->
+                            return@withLock current
+                    }
+                    action=next
+                }
+                @Suppress("UNREACHABLE_CODE")
+                error("Unreachable")
+            }catch(e:TimeoutCancellationException){
+                program?.onTimeout() ?: TpsSongAction.Failed(TpsSongFailure.TIMEOUT_BEGIN)
+            }catch(e:CancellationException){
+                program?.invalidate(TpsSongInvalidation.LINK_LOST)
+                throw e
+            }catch(_:Exception){
+                program?.invalidate(TpsSongInvalidation.LINK_LOST)
+                    ?: TpsSongAction.Failed(TpsSongFailure.LINK_LOST)
+            }finally{close()}
         }
 
         override fun close(){
@@ -539,7 +629,29 @@ private class GattSession(private val context: Context) : AutoCloseable {
             else -> ReadyInvalidation.LINK_INVALIDATED
         }
     }
+    // RSSI is a controller measurement, not a characteristic operation. Its
+    // callback never enters the protocol event/notification queues. At most one
+    // outstanding request per GATT; a late reply can never satisfy a newer read.
+    private class RssiRequest(val at:Long,val result:CompletableDeferred<NearbySample?>)
+    private val pendingRssi=java.util.concurrent.atomic.AtomicReference<RssiRequest?>(null)
+    suspend fun nearbySignal():NearbySample? {
+        val handle=gatt?.takeIf{connected} ?:return null
+        val request=RssiRequest(SystemClock.elapsedRealtime(),CompletableDeferred())
+        if(!pendingRssi.compareAndSet(null,request))return null
+        if(!runCatching{handle.readRemoteRssi()}.getOrDefault(false)){
+            pendingRssi.compareAndSet(request,null);return null
+        }
+        // On timeout/cancel retain the correlation until the actual callback
+        // or close; do not wait, retry or delay Ring/Stop to obtain a reading.
+        return withTimeoutOrNull(900L){request.result.await()}
+    }
     private val callback = object : BluetoothGattCallback() {
+        override fun onReadRemoteRssi(g:BluetoothGatt,rssi:Int,status:Int){
+            val request=pendingRssi.getAndSet(null)?:return
+            request.result.complete(if(status==BluetoothGatt.GATT_SUCCESS && connected && rssi in -127..-1)
+                NearbySample(rssi,request.at,NearbySignalSource.READY_LINK) else null)
+        }
+
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 if (disconnected) return
@@ -639,6 +751,7 @@ private class GattSession(private val context: Context) : AutoCloseable {
         linkUp = false
         events.close()
         notifications.close()
+        pendingRssi.getAndSet(null)?.result?.complete(null)
         replyActivity.close()
         gatt?.let {
             runCatching { it.disconnect() }
@@ -663,14 +776,35 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
     private var receiveNonce = 0L
     private var ready = false
     private var tkaNegotiated=false
+    private var tdtNegotiated=false
+    private var reversePressArm:ReversePressTestArm?=null
+    private var reverseAssignment:ReadyAssignment?=null
+    private var reverseForeground:()->Boolean={false}
+    private var reverseDeliveryEnabled=false
+    // A known exact event may be safely consumed during an explicit command
+    // on a previously armed session, but must never dispatch a phone alert.
+    fun attachReversePressArm(target:ReadyAssignment,arm:ReversePressTestArm,foreground:()->Boolean){
+        if(ready&&tdtNegotiated&&arm.canObserve(target)&&foreground()){
+            reversePressArm=arm;reverseAssignment=target;reverseForeground=foreground
+            reverseDeliveryEnabled=true
+        }
+    }
+    fun disableReverseDelivery(){reverseDeliveryEnabled=false}
+    private fun reverseCanObserve():Boolean=reverseDeliveryEnabled&&tdtNegotiated&&reverseForeground()&&
+        (reverseAssignment?.let{reversePressArm?.canObserve(it)}==true)
     private var foregroundTkaLease:ForegroundTkaLease?=null
     fun attachForegroundTkaLease(lease:ForegroundTkaLease){foregroundTkaLease=lease}
-    var ordinarySongSupported=false
-        private set
     var timedSongSupported = false
         private set
     var programmableSoundCapability = ProgrammableSoundCapability.UNKNOWN
         private set
+    var readyMps = 0
+        private set
+    fun tpsSongReadyEvidence()=TpsSongReadyEvidence(
+        authenticated=ready,
+        capability=programmableSoundCapability,
+        mps=readyMps,
+    )
 
     /** Only an already authenticated, exact CHECK can enter this helper.
      * GATT write success is not a protocol ACK; there is no reply expected. */
@@ -702,8 +836,21 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
     suspend fun handleIdleControl():ReadyInvalidation? {
         val frame=gatt.pollPendingResponse()?:return ReadyInvalidation.control(ReadyControl.MALFORMED)
         val category=try {
-            ReadyControlProtocol.inspect(cid,requireNotNull(sessionKey),receiveNonce+1,frame,tkaNegotiated)
+            ReadyControlProtocol.inspect(cid,requireNotNull(sessionKey),receiveNonce+1,frame,tkaNegotiated,reverseCanObserve())
         }finally{frame.fill(0)}
+        if(category==ReadyControl.REVERSE_DOUBLE_TEST||category==ReadyControl.REVERSE_SINGLE_IGNORED){
+            receiveNonce+=1 // exact authenticated next frame, no response write
+            if(category==ReadyControl.REVERSE_SINGLE_IGNORED){
+                controlDiagnostic(category.diagnosticCode)
+                return null
+            }
+            // Recheck consent/lease at dispatch. No event after handoff, pause,
+            // revision change or one previous accepted explicit test.
+            if(!reverseCanObserve()||reverseAssignment?.let{reversePressArm?.deliver(it)}!=true)
+                return ReadyInvalidation.control(ReadyControl.REVERSE_NOT_ARMED)
+            controlDiagnostic(category.diagnosticCode)
+            return null
+        }
         if(category!=ReadyControl.TKA_CHECK)return ReadyInvalidation.control(category)
         receiveNonce+=1 // exact authenticated next frame, advanced once
         return try {
@@ -732,7 +879,7 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
                 if (result.code == expected) return@withTimeout result
                 // Never consider a control notification to be a Ring/Stop
                 // acknowledgement. Both share the same verified RX nonce.
-                val control=if(cid!=0&&ready)ReadyControlProtocol.classify(result,tkaNegotiated) else ReadyControl.UNKNOWN
+                val control=if(cid!=0&&ready)ReadyControlProtocol.classify(result,tkaNegotiated,tdtNegotiated&&reversePressArm!=null) else ReadyControl.UNKNOWN
                 if(control==ReadyControl.TKA_CHECK){
                     if(++interleavedControls>ForegroundTkaLease.MAX_RESPONSES)
                         throw OperationFailure("Too many tracker control replies","READY_TKA_LIMIT")
@@ -740,6 +887,13 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
                     // keepalive. Continue waiting for the already-issued
                     // explicit command's independently authenticated ACK.
                     respondTkaIfAllowed()
+                    continue
+                }
+                if(control==ReadyControl.REVERSE_DOUBLE_TEST||control==ReadyControl.REVERSE_SINGLE_IGNORED){
+                    if(++interleavedControls>ForegroundTkaLease.MAX_RESPONSES)
+                        throw OperationFailure("Too many tracker control replies","READY_TKA_LIMIT")
+                    // Explicit Ring/Stop has priority; ignore the known event,
+                    // never emit a reverse-phone callback or treat it as ACK.
                     continue
                 }
                 throw OperationFailure("Tracker rejected the request",if(control==ReadyControl.UNKNOWN)"REPLY_UNEXPECTED"else control.diagnosticCode)
@@ -761,11 +915,70 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
         sendNonce += 1
         val readyMessage = request(TileProtocol.channel(cid, requireNotNull(sessionKey), sendNonce, byteArrayOf(0x12, 0x13)),
             1, readyReply = true)
-        ordinarySongSupported=RingSoundPolicy.ordinarySongSupported(readyMessage.payload)
         timedSongSupported = TileProtocol.supportsTimedSong(readyMessage.payload)
         tkaNegotiated=ReadyControlProtocol.tkaAdvertised(readyMessage.payload)
+        tdtNegotiated=ReadyControlProtocol.tdtAdvertised(readyMessage.payload)
         programmableSoundCapability = TileProtocol.programmableSoundCapability(readyMessage.payload)
+        readyMps = readyMessage.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
         ready = true
+    }
+
+    /** Shared receive loop for TPS exchanges on an authenticated TOA channel.
+     * Interleaved TKA/reverse control frames consume exactly their own RX
+     * nonce; TKA is answered only under the existing foreground lease and is
+     * never returned as a SONG reply. Outer 0x05 TOA errors pass through to the
+     * pure parser so they fail as DeviceError. */
+    private suspend fun tpsSongReceive(): TileProtocol.Reply {
+        var interleavedControls=0
+        while(true){
+            val frameReceived=gatt.nextResponse()
+            if(frameReceived.isEmpty()||(frameReceived[0].toInt() and 255)!=cid)continue
+            receiveNonce+=1
+            val result=TileProtocol.parseChannel(cid,requireNotNull(sessionKey),receiveNonce,frameReceived)
+                ?:continue
+            if(result.code==TpsSongFrames.RESPONSE_OUTER_SONG||result.code==TpsSongFrames.OUTER_SONG)
+                return result
+            val control=ReadyControlProtocol.classify(result,tkaNegotiated,tdtNegotiated&&reversePressArm!=null)
+            if(control==ReadyControl.TKA_CHECK){
+                if(++interleavedControls>ForegroundTkaLease.MAX_RESPONSES)
+                    throw OperationFailure("Too many tracker control replies","READY_TKA_LIMIT")
+                // If the original foreground lease is gone, send no keepalive;
+                // keep waiting for the independently authenticated SONG reply.
+                respondTkaIfAllowed()
+                continue
+            }
+            if(control==ReadyControl.REVERSE_DOUBLE_TEST||control==ReadyControl.REVERSE_SINGLE_IGNORED){
+                if(++interleavedControls>ForegroundTkaLease.MAX_RESPONSES)
+                    throw OperationFailure("Too many tracker control replies","READY_TKA_LIMIT")
+                // An explicit programming request has priority; never dispatch
+                // a reverse-phone callback or treat the event as a SONG reply.
+                continue
+            }
+            throw OperationFailure("Tracker rejected the request",
+                if(control==ReadyControl.UNKNOWN)"REPLY_UNEXPECTED"else control.diagnosticCode)
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("Unreachable")
+    }
+
+    // TPS programming seam helpers. They only send the supplied opaque frames
+    // on an already authenticated TOA channel; no signing or key access.
+    suspend fun tpsSongExchange(message:ByteArray):TileProtocol.Reply {
+        check(ready)
+        sendNonce+=1
+        gatt.write(TileProtocol.channel(cid,requireNotNull(sessionKey),sendNonce,message))
+        return withTimeout(5_000L){ tpsSongReceive() }
+    }
+
+    suspend fun tpsSongWriteOnly(message:ByteArray) {
+        check(ready)
+        sendNonce+=1
+        gatt.write(TileProtocol.channel(cid,requireNotNull(sessionKey),sendNonce,message))
+    }
+
+    suspend fun tpsSongAwaitReply():TileProtocol.Reply {
+        check(ready)
+        return withTimeout(5_000L){ tpsSongReceive() }
     }
 
     suspend fun command(action: RingAction, settings: RingSettings? = null, retain: Boolean = false) {
@@ -792,7 +1005,7 @@ private class TileSession(private val gatt: GattSession,private val controlDiagn
         }
     }
 
-    override fun close() { foregroundTkaLease=null; sessionKey?.fill(0); sessionKey = null; token.fill(0) }
+    override fun close() { foregroundTkaLease=null;reversePressArm=null;reverseAssignment=null;reverseDeliveryEnabled=false;reverseForeground={false}; sessionKey?.fill(0); sessionKey = null; token.fill(0) }
 }
 
 

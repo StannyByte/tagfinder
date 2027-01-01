@@ -112,6 +112,12 @@ internal class ForegroundReadyPool<L : PreparedLinkResource>(private val now: ()
         return entries.keys.toSet()
     }
 
+    /** Borrow an existing lease for a read only. Never claim, renew or create one. */
+    fun peek(id: ReadyAssignment): L? {
+        prune()
+        return entries[id]?.link
+    }
+
     /** Consumes a prepared handle; no pool code can close it afterwards. */
     fun claim(id: ReadyAssignment): L? {
         prune()

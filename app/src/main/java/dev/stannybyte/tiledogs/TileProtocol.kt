@@ -49,7 +49,7 @@ internal object TileProtocol {
     }
 
     fun ringCommand(settings: RingSettings, timedSongSupported: Boolean): ByteArray {
-        return RingSoundPolicy.command(settings,timedSongSupported)
+        return RingCommandPolicy.command(settings,timedSongSupported)
     }
 
     fun token(): ByteArray = ByteArray(4).also { SecureRandom().nextBytes(it) }

@@ -10,7 +10,7 @@ internal class ReadyInvalidation private constructor(val diagnosticCode: String)
         val TKA_NOT_ALLOWED=ReadyInvalidation("READY_TKA_LEASE_UNAVAILABLE")
         val TKA_WRITE_FAILED=ReadyInvalidation("TKA_RESPONSE_FAILED")
         fun control(value:ReadyControl):ReadyInvalidation {
-            require(value!=ReadyControl.TKA_CHECK)
+            require(value !in setOf(ReadyControl.TKA_CHECK,ReadyControl.REVERSE_DOUBLE_TEST,ReadyControl.REVERSE_SINGLE_IGNORED))
             return ReadyInvalidation(value.diagnosticCode)
         }
         fun gattClosed(status:Int)=ReadyInvalidation(

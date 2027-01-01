@@ -95,6 +95,23 @@ internal class ForegroundPresencePolicy(private val now: () -> Long) {
     }
 }
 
+/** One coalesced, foreground refresh intent. Repeated requests cannot extend
+ * the wait indefinitely; a scan already in progress fulfils the same intent.
+ * The foreground scan policy still controls every actual radio start. */
+internal class ForegroundRefreshRequest(private val now: () -> Long) {
+    private var requestedAt: Long? = null
+    fun request() {
+        if (!pending()) requestedAt = now()
+    }
+    fun pending(): Boolean {
+        val at = requestedAt ?: return false
+        if (now() - at !in 0L until MAX_WAIT_MS) { clear(); return false }
+        return true
+    }
+    fun clear() { requestedAt = null }
+    companion object { const val MAX_WAIT_MS = 35_000L }
+}
+
 /** Lightweight within-scan smoothing. Median of at most three actual samples;
  * the latest real sample timestamp ages independently. No extra scan dwell. */
 internal class RecentSignalSamples {

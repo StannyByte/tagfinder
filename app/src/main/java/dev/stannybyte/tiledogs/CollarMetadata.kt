@@ -68,7 +68,7 @@ internal object BatteryCapability {
 
 /** Optional metadata, in the existing encrypted collar row, never in diagnostics. */
 data class CollarMetadata(val location: PhoneSighting? = null, val battery: BatteryReading? = null) {
-    override fun toString() = "CollarMetadata(redacted)"
+    override fun toString() = "TrackerMetadata(redacted)"
     fun withSighting(value: PhoneSighting?): CollarMetadata =
         if (value != null && (location == null || value.seenAt >= location.seenAt)) copy(location = value) else this
 

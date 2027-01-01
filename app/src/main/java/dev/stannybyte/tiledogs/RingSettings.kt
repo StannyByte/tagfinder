@@ -6,7 +6,6 @@ internal enum class RingVolume(val wire: Int) { LOW(1), MEDIUM(2), HIGH(3) }
 internal data class RingSettings(
     val volume: RingVolume = RingVolume.HIGH,
     val durationSeconds: Int = 15,
-    val sound:RingSound=RingSound.FIND,
 ) {
     init { require(durationSeconds in 3..30) }
 }
@@ -41,6 +40,8 @@ internal interface ActiveRingSession : AutoCloseable {
  */
 internal interface PreparedTrackerLink : PreparedLinkResource {
     val observation: AuthenticatedObservation
+    /** Fresh controller RSSI only; never the stored handshake advertisement. */
+    suspend fun nearbySignal(): NearbySample?
     /** Read the existing owner-proved READY hint; this sends no radio command. */
     val programmableSoundCapability: ProgrammableSoundCapability
     /** Synchronous handoff marker prevents a new idle response after claim. */

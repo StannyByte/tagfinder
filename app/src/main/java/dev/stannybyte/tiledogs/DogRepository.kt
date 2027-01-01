@@ -22,10 +22,13 @@ internal data class DogProfile(
     val phoneSighting: PhoneSighting? = null,
     val battery: BatteryReading? = null,
     val signalAt: Long? = null,
-    val ringSound: RingSound = RingSound.FIND,
-    val verifiedRingSounds: Set<RingSound> = emptySet(),
+    val accountRole: AccountTrackerRole = AccountTrackerRole.LEGACY,
+    val deviceInfo: TrackerDeviceInfo? = null,
+    val hiddenLocally:Boolean = false,
+    val localBatteryReplacedAt:Long? = null,
+    val ownerContactNote:String? = null,
 ) {
-    override fun toString() = "DogProfile(redacted)"
+    override fun toString() = "TrackerProfile(redacted)"
 }
 
 internal data class RadioSightingUpdate(
@@ -42,11 +45,14 @@ internal data class RadioSightingUpdate(
 internal class DogRepository(
     private val store: SecureCollarStore,
     private val photos: DogPhotoStore? = null,
+    private val onBatteryRecorded: suspend (ReadyAssignment,BatteryReading)->Unit = {_,_->},
 ) {
     /** Serialize photo actions while expensive decoding happens outside the vault monitor. */
     private val photoActions = Mutex()
 
-    suspend fun profiles(): List<DogProfile> = withContext(Dispatchers.IO) {
+    /** Radio, alerts, widgets and Map always see active rows unless the
+     * management UI explicitly asks for the whole retained archive. */
+    suspend fun profiles(includeHidden:Boolean=false): List<DogProfile> = withContext(Dispatchers.IO) {
         synchronized(store) {
             val rows = store.load()
             try {
@@ -56,21 +62,22 @@ internal class DogRepository(
                 // not block authorised Ring/Stop or discard owner grants.
                 val pruned = DogMutations.pruneAcknowledgements(rows, System.currentTimeMillis())
                 if (pruned != rows) runCatching { store.save(pruned) }
-                rows.map { DogProfile(
+                (if(includeHidden)rows else DogMutations.active(rows)).map { DogProfile(
                     it.dog.id, it.dog.name, it.dog.seenAt, it.dog.rssi,
-                    it.dog.photoRevision, it.dog.assignmentRevision, it.dog.phoneSighting, it.dog.battery, it.dog.signalAt, it.dog.ringSound, it.dog.verifiedRingSounds,
+                    it.dog.photoRevision, it.dog.assignmentRevision, it.dog.phoneSighting, it.dog.battery, it.dog.signalAt, it.grant.accountRole, it.dog.deviceInfo,
+                    it.dog.hiddenLocally,it.dog.localBatteryReplacedAt,it.dog.ownerContactNote,
                 ) }
             } finally { rows.forEach { it.close() } }
         }
     }
 
-    suspend fun <T> withOwnedCollars(block: suspend (List<EnrolledCollar>) -> T): T {
+    suspend fun <T> withOwnedCollars(includeHidden:Boolean=false,block: suspend (List<EnrolledCollar>) -> T): T {
         // Assign inside IO, close outside even if dispatch is cancelled before
         // the caller observes the result.
         var rows: List<EnrolledCollar> = emptyList()
         return try {
             withContext(Dispatchers.IO) { rows = store.load() }
-            block(rows)
+            block(if(includeHidden) rows else DogMutations.active(rows))
         } finally { rows.forEach { it.close() } }
     }
 
@@ -153,20 +160,50 @@ internal class DogRepository(
             else dog.copy(phoneSighting = sighting)
         }
 
-    suspend fun recordBattery(id: String, expectedAssignmentRevision: Long, reading: BatteryReading): Boolean =
-        recordIfCurrent(id, expectedAssignmentRevision) { dog ->
+    suspend fun recordBattery(id: String, expectedAssignmentRevision: Long, reading: BatteryReading): Boolean {
+        val accepted=recordIfCurrent(id, expectedAssignmentRevision) { dog ->
             if (dog.battery != null && (reading.observedAt < dog.battery.observedAt ||
                 (reading.observedAt == dog.battery.observedAt &&
                     dog.battery.source == BatterySource.STANDARD_BLE &&
                     reading.source != BatterySource.STANDARD_BLE))) null
             else dog.copy(battery = reading)
         }
+        // Never notify for a failed/stale write. The optional observer runs
+        // outside the encrypted profile monitor and cannot block owner data.
+        if(accepted)try{onBatteryRecorded(ReadyAssignment(id,expectedAssignmentRevision),reading)}
+        catch(e:kotlinx.coroutines.CancellationException){throw e}
+        catch(_:Exception){}
+        return accepted
+    }
 
-    suspend fun setRingSound(id:String,expectedAssignmentRevision:Long,sound:RingSound,confirmedPreview:Boolean):Boolean =
-        recordIfCurrent(id,expectedAssignmentRevision){dog->
-            val verified=dog.verifiedRingSounds.let{if(confirmedPreview&&sound.builtInBeep)it+sound else it}
-            if(!selectableRingSound(sound,verified))null else dog.copy(ringSound=sound,verifiedRingSounds=verified)
+    /** Account-reported non-location metadata is independent of optional
+     * Map history, analogous to cached battery information. Bind updates to
+     * the exact current assignment and keep their own retrieval timestamps. */
+    suspend fun recordDeviceInfo(id:String, expectedAssignmentRevision:Long, info:TrackerDeviceInfo):Boolean =
+        recordIfCurrent(id, expectedAssignmentRevision) { dog ->
+            val newest = TrackerDeviceInfoCodec.newer(dog.deviceInfo,info)
+            if (newest == dog.deviceInfo) null else dog.copy(deviceInfo=newest)
         }
+
+    /** Explicit local note only. Does not change battery measurements or
+     * acknowledge/reset any alert. An actual newer source reading decides. */
+    suspend fun recordBatteryReplacement(id:String,expectedAssignmentRevision:Long,at:Long?):Boolean {
+        require(at==null||at in TrackerDeviceInfoCodec.MIN_DATE_MS..System.currentTimeMillis())
+        return recordIfCurrent(id,expectedAssignmentRevision){dog->dog.copy(localBatteryReplacedAt=at)}
+    }
+
+    /** Optional owner "If found" note. Null or blank removes it; never changes
+     * the radio assignment, grant or any measurement. */
+    suspend fun setOwnerNote(id:String,expectedAssignmentRevision:Long,note:String?):Boolean {
+        val cleaned=OwnerCard.validatedNote(note)
+        return recordIfCurrent(id,expectedAssignmentRevision){dog->
+            if(dog.ownerContactNote==cleaned)null else dog.copy(ownerContactNote=cleaned)
+        }
+    }
+
+    /** Caller serializes this with the radio admission gate. */
+    suspend fun setHidden(id:String,expectedAssignmentRevision:Long,hidden:Boolean) =
+        mutate {rows->DogMutations.visibility(rows,id,expectedAssignmentRevision,hidden)}
 
     suspend fun rename(id: String, name: String) {
         val trimmed = name.trim().take(100)
@@ -288,23 +325,38 @@ internal class DogRepository(
 
 /** Pure mutation rules with no filesystem, Android dependency, or BLE access. */
 internal object DogMutations {
-    /** One atomic reorder; reject stale/missing/duplicate IDs without changing
-     * any profile or grant. Does not replace assignments or observation data. */
+    fun active(rows:List<EnrolledCollar>):List<EnrolledCollar> = rows.filterNot{it.dog.hiddenLocally}
+
+    /** Visibility is a local, explicit transition, not a new owner grant.
+     * Invalidate stale radio/widget/alert/Map revision callbacks on both
+     * hide and restore while retaining the same name/photo/key/order. */
+    fun visibility(rows:List<EnrolledCollar>,id:String,expected:Long,hidden:Boolean):List<EnrolledCollar>{
+        val row=rows.singleOrNull{it.dog.id==id&&it.dog.assignmentRevision==expected}
+            ?:throw OperationFailure("Tracker changed. Try again.","STALE_ASSIGNMENT")
+        if(row.dog.hiddenLocally==hidden)return rows
+        return rows.map{if(it!==row)it else EnrolledCollar(
+            row.dog.copy(hiddenLocally=hidden,assignmentRevision=Math.addExact(expected,1L)),row.grant)}
+    }
+
+    /** Reorder active items using their current ID set; hidden slots and
+     * relative order stay unchanged until the user explicitly restores. */
     fun reorder(rows: List<EnrolledCollar>, ids: List<String>): List<EnrolledCollar> {
-        val byId = rows.associateBy { it.dog.id }
-        require(byId.size == rows.size && ids.size == rows.size && ids.toSet() == byId.keys) {
-            "Tracker list changed"
-        }
-        return ids.map { byId.getValue(it) }
+        val active=active(rows)
+        val byId=active.associateBy{it.dog.id}
+        require(byId.size==active.size&&ids.size==active.size&&ids.toSet()==byId.keys){"Tracker list changed"}
+        val ordered=ids.map{byId.getValue(it)}.iterator()
+        return rows.map{if(it.dog.hiddenLocally)it else ordered.next()}
     }
 
     fun move(rows: List<EnrolledCollar>, id: String, direction: Int): List<EnrolledCollar> {
         require(direction == -1 || direction == 1)
-        require(rows.count { it.dog.id == id } == 1) { "Tracker not found" }
-        val from = rows.indexOfFirst { it.dog.id == id }
-        val to = from + direction
-        if (to !in rows.indices) return rows
-        return rows.toMutableList().apply { add(to, removeAt(from)) }
+        val ids=active(rows).map{it.dog.id}.toMutableList()
+        val from=ids.indexOf(id)
+        require(from>=0){"Tracker not found"}
+        val to=from+direction
+        if(to !in ids.indices)return rows
+        ids.add(to,ids.removeAt(from))
+        return reorder(rows,ids)
     }
 
     fun rename(rows: List<EnrolledCollar>, id: String, name: String): List<EnrolledCollar> {
@@ -329,21 +381,23 @@ internal object DogMutations {
     }
 
     fun replace(rows: List<EnrolledCollar>, id: String, grant: CollarGrant): List<EnrolledCollar> {
-        require(rows.count { it.dog.id == id } == 1) { "Tracker not found" }
+        require(grant.accountRole.canEnroll) { "New tracker ownership is not verified" }
+        require(rows.count { it.dog.id == id && !it.dog.hiddenLocally } == 1) { "Tracker not found" }
         require(rows.none { it.dog.id != id && (it.grant.id == grant.id ||
             (grant.address != null && it.grant.address == grant.address)) }) { "Tracker already assigned" }
         return rows.map { row ->
             if (row.dog.id != id) row else if (row.grant.id == grant.id)
-                EnrolledCollar(row.dog.copy(transportId = grant.id), grant)
+                EnrolledCollar(row.dog.copy(transportId = grant.id, deviceInfo=TrackerDeviceInfoCodec.newer(row.dog.deviceInfo,grant.deviceInfo)), grant)
             else EnrolledCollar(
                 row.dog.copy(transportId = grant.id, seenAt = null, rssi = null,
                     assignmentRevision = Math.addExact(row.dog.assignmentRevision, 1L),
-                    phoneSighting = null, battery = null, acknowledgements = emptyList(), activityClearedAt = null, signalAt = null, ringSound = RingSound.FIND, verifiedRingSounds=emptySet()), grant
+                    phoneSighting = null, battery = null, acknowledgements = emptyList(), activityClearedAt = null, signalAt = null, deviceInfo=grant.deviceInfo, localBatteryReplacedAt=null, ownerContactNote=null), grant
             )
         }
     }
 
     fun mergeAuthorised(rows: List<EnrolledCollar>, grants: List<CollarGrant>): List<EnrolledCollar> {
+        require(grants.all { it.accountRole.canEnroll }) { "New tracker ownership is not verified" }
         require(grants.map { it.id }.toSet().size == grants.size) { "Duplicate tracker selection" }
         val incomingAddresses = grants.mapNotNull { it.address }
         require(incomingAddresses.toSet().size == incomingAddresses.size) { "Duplicate tracker selection" }
@@ -356,7 +410,7 @@ internal object DogMutations {
             val index = result.indexOfFirst { it.grant.id == grant.id }
             if (index >= 0) {
                 val current = result[index]
-                result[index] = EnrolledCollar(current.dog.copy(transportId = grant.id), grant)
+                result[index] = EnrolledCollar(current.dog.copy(transportId = grant.id, deviceInfo=TrackerDeviceInfoCodec.newer(current.dog.deviceInfo,grant.deviceInfo)), grant)
             } else result.add(EnrolledCollar.new(grant))
         }
         require(result.size <= CollarVaultCodec.MAX_ROWS) { "Too many trackers" }
@@ -377,6 +431,7 @@ internal object DogMutations {
         var changed = false
         val next = rows.map { row ->
             val dog = row.dog
+            if(dog.hiddenLocally)return@map row
             val best = grouped[dog.id]?.asSequence()?.filter { hit ->
                 hit.assignmentRevision == dog.assignmentRevision &&
                     hit.seenAt > 0 && (hit.rssi == null || hit.rssi in -127..-1) &&
@@ -404,12 +459,12 @@ internal object DogMutations {
     data class CurrentMutation(val rows: List<EnrolledCollar>, val accepted: Boolean, val changed: Boolean)
     fun current(rows: List<EnrolledCollar>, id: String, expected: Long,
                 update: (DogCollar) -> DogCollar?): CurrentMutation {
-        val row = rows.singleOrNull { it.dog.id == id && it.dog.assignmentRevision == expected }
+        val row = rows.singleOrNull { it.dog.id == id && it.dog.assignmentRevision == expected && !it.dog.hiddenLocally }
             ?: return CurrentMutation(rows, false, false)
         val updated = update(row.dog) ?: return CurrentMutation(rows, false, false)
         // Callback updates local metadata only. Never change the mapping.
         require(updated.id == row.dog.id && updated.transportId == row.dog.transportId &&
-            updated.assignmentRevision == expected)
+            updated.assignmentRevision == expected && !updated.hiddenLocally)
         if (updated == row.dog) return CurrentMutation(rows, true, false)
         return CurrentMutation(rows.map {
             if (it !== row) it else EnrolledCollar(updated, row.grant)

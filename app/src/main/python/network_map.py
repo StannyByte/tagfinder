@@ -7,6 +7,7 @@ History is a separate explicit bounded read of one enrolled account member.
 No password retention, reporter identity, background polling, or raw logging.
 """
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -20,14 +21,15 @@ from uuid import UUID, uuid4
 import aiohttp
 import certifi
 from yarl import URL
-from owner_account import _origin_check, _deny_redirect
+from owner_account import _origin_check, _deny_redirect, authenticated_subject, _canonical_uuid
+from tracker_device_info import extract_device_info
 from tile_legacy_compat.cloud import API_URL, API_VERSION, APP_ID, APP_VERSION, USER_AGENT
 from tile_legacy_compat.exceptions import TileCloudError
 
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
 MAX_TIMESTAMP_MS = (1 << 63) - 1  # JSON/Kotlin signed Long interoperability, not a session TTL
 MAX_RESPONSE_BYTES = 256 * 1024
-MAX_HISTORY_RANGE_MS = 86_400_000
+MAX_HISTORY_RANGE_MS = 30 * 24 * 60 * 60 * 1000
 HISTORY_CLOCK_TOLERANCE_MS = 60_000
 MAX_HISTORY_RAW_ROWS = 2048
 MAX_HISTORY_POINTS = 128
@@ -98,6 +100,29 @@ def _owned_detail(owned_id, result, members):
     return True
 
 
+def owner_subject_digest(subject, client):
+    """Session-scoped, non-reversible identity comparison; never return UUID."""
+    subject = _canonical_uuid(subject)
+    if subject is None:
+        return None
+    try:
+        if str(UUID(client)) != client:
+            return None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return hashlib.sha256((client + ":" + subject).encode("ascii")).hexdigest()
+
+
+def parse_device_info(owned_id, result, now, members, client, subject_digest):
+    if not _owned_detail(owned_id, result, members) or result.get("tile_type") not in (None, "TILE"):
+        return None
+    owner = owner_subject_digest(result.get("owner_user_uuid"), client)
+    if subject_digest is None or owner is None or subject_digest != owner:
+        return None
+    info = extract_device_info(result, now, owned_id)
+    return {"id": owned_id, "deviceInfo": info} if info is not None else None
+
+
 def parse_battery(owned_id, result, now, members):
     """Existing account-reported coarse battery status. No percentage inference.
     fetchedAt denotes retrieval, not a proven physical measurement timestamp.
@@ -145,12 +170,16 @@ def parse_session(saved, now):
         parsed.load(cookie)
         if not parsed:
             return None
-        return {"clientUuid": client, "expiresAt": expires, "cookie": cookie}
+        result = {"clientUuid": client, "expiresAt": expires, "cookie": cookie}
+        digest = saved.get("ownerSubjectDigest")
+        if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+            result["ownerSubjectDigest"] = digest
+        return result
     except (CookieError, ValueError, TypeError, KeyError):
         return None
 
 
-def capture_session(client, expiry, jar, scoped_ids, request_started, now, extra_endpoints=()):
+def capture_session(client, expiry, jar, scoped_ids, request_started, now, extra_endpoints=(), owner_digest=None):
     """Persist only the same server cookies for membership and owned details.
 
     The login result supplies a provider expiry (epoch milliseconds). Never
@@ -184,15 +213,18 @@ def capture_session(client, expiry, jar, scoped_ids, request_started, now, extra
         if matched != selected:
             return None
         return parse_session({"clientUuid": client, "expiresAt": expiry,
-                              "cookie": next(iter(headers))}, now)
+                              "cookie": next(iter(headers)), "ownerSubjectDigest": owner_digest}, now)
     except (CookieError, ValueError, TypeError, OverflowError, OSError, AttributeError):
         # Unknown cookie metadata is not a reason to extend a provider session.
         return None
 
 
 def validate_history_range(start_ms, end_ms, now):
-    # Only the user's current <=24-hour window; no historical pagination or
-    # conversion of unverified seconds/dates. Validate before network access.
+    # Explicit current window up to 30 days: the published pytile history read
+    # accepts arbitrary start_ts/end_ts milliseconds (its own example spans a
+    # month), and the official app advertises up to 30 days for entitled plans.
+    # No pagination, chunking or conversion of unverified seconds/dates.
+    # Validate before network access.
     if type(start_ms) is not int or type(end_ms) is not int:
         raise ValueError("Invalid history range")
     if not (0 < start_ms < end_ms <= MAX_TIMESTAMP_MS
@@ -209,12 +241,17 @@ def parse_history(owned_id, result, members, start_ms, end_ms):
     Reject an unexpected identity for the entire response; never allow points
     from another account/member to be silently mixed with the selected item.
     Drop malformed/out-of-range observations, including seconds and booleans.
+    Returns rows, whether the local point cap truncated them, the total number
+    of distinct valid provider points, and the provider's completion hint
+    (True for Y, False for N, None when unknown).
     """
     if owned_id not in members or not isinstance(result, dict):
         raise TileCloudError("History unavailable")
+    complete = result.get("complete_history")
     raw = result.get("location_updates")
-    if not isinstance(result.get("complete_history"), str) or not isinstance(raw, list) or len(raw) > MAX_HISTORY_RAW_ROWS:
+    if not isinstance(complete, str) or not isinstance(raw, list) or len(raw) > MAX_HISTORY_RAW_ROWS:
         raise TileCloudError("Unexpected history result")
+    provider_complete = True if complete == "Y" else False if complete == "N" else None
     points = set()
     for row in raw:
         if not isinstance(row, dict) or _canonical_id(row.get("tile_uuid")) != owned_id:
@@ -230,8 +267,10 @@ def parse_history(owned_id, result, members, start_ms, end_ms):
     # Stable descending timestamp; deterministic ties; exact duplicate points
     # removed, with neither interpolation nor sequence/precision speculation.
     ordered = sorted(points, reverse=True)
+    total = len(ordered)
     return ([{"id": owned_id, "latitude": lat, "longitude": lon, "reportedAt": at}
-             for at, lat, lon in ordered[:MAX_HISTORY_POINTS]], len(ordered) > MAX_HISTORY_POINTS)
+             for at, lat, lon in ordered[:MAX_HISTORY_POINTS]],
+            total > MAX_HISTORY_POINTS, total, provider_complete)
 
 
 async def _fetch(ids, saved_session, email, password, remember_session, history_range=None):
@@ -254,6 +293,7 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
     ) as session:
         client = prior["clientUuid"] if prior else str(uuid4())
         expiry = prior["expiresAt"] if prior else None
+        subject_digest = prior.get("ownerSubjectDigest") if prior else None
         headers = {"User-Agent": USER_AGENT, "tile_api_version": API_VERSION,
                    "tile_app_id": APP_ID, "tile_app_version": APP_VERSION, "tile_client_uuid": client}
 
@@ -297,6 +337,7 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
             login = await request("post", f"clients/{client}/sessions", data={"email": email, "password": password})
             if isinstance(login, dict):
                 expiry = login.get("session_expiration_timestamp")
+                subject_digest = owner_subject_digest(authenticated_subject(login), client)
             # No password used in subsequent requests.
             email = password = None
 
@@ -314,8 +355,10 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
             try:
                 data = await request("get", endpoint, history_read=True, allow_redirects=False,
                                      params={"aggregation": "False", "start_ts": start_ms, "end_ts": end_ms})
-                rows, truncated = parse_history(scoped_ids[0], data, members, start_ms, end_ms)
+                rows, truncated, provider_points, provider_complete = parse_history(
+                    scoped_ids[0], data, members, start_ms, end_ms)
                 result = {"status": "ok", "history": rows, "truncated": truncated,
+                          "providerPoints": provider_points, "providerComplete": provider_complete,
                           "rangeStart": start_ms, "rangeEnd": end_ms, "fetchedAt": _now()}
             except AuthExpired:
                 raise
@@ -325,7 +368,7 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
                 result = {"status": "unavailable"}
             if remember_session:
                 captured = capture_session(client, expiry, session.cookie_jar, scoped_ids, now, _now(),
-                                           extra_endpoints=(endpoint,))
+                                           extra_endpoints=(endpoint,), owner_digest=subject_digest)
                 if captured:
                     result["session"] = captured
                 elif prior:
@@ -333,6 +376,7 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
             return result
         rows = []
         batteries = []
+        device_infos = []
         unavailable_count = len(ids) - len(scoped_ids)
         authorised_details = 0
         for owned_id in scoped_ids:
@@ -344,6 +388,9 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
                 battery = parse_battery(owned_id, detail, fetched_at, members)
                 if battery:
                     batteries.append(battery)
+                info = parse_device_info(owned_id, detail, fetched_at, members, client, subject_digest)
+                if info:
+                    device_infos.append(info)
                 if row:
                     rows.append(row)
                 else:
@@ -353,9 +400,10 @@ async def _fetch(ids, saved_session, email, password, remember_session, history_
             except (TileCloudError, aiohttp.ClientError, TimeoutError, ValueError):
                 unavailable_count += 1
 
-        result = {"status": "ok" if authorised_details else "unavailable", "reports": rows, "batteries": batteries, "unavailableCount": unavailable_count}
+        result = {"status": "ok" if authorised_details else "unavailable", "reports": rows, "batteries": batteries, "deviceInfos": device_infos, "unavailableCount": unavailable_count}
         if remember_session:
-            captured = capture_session(client, expiry, session.cookie_jar, scoped_ids, now, _now()) if scoped_ids else None
+            captured = capture_session(client, expiry, session.cookie_jar, scoped_ids, now, _now(),
+                                       owner_digest=subject_digest) if scoped_ids else None
             if captured:
                 result["session"] = captured
             elif prior:
@@ -382,7 +430,8 @@ def refresh_network_map(ids_json, session_json, email, password, remember_sessio
 
 
 def refresh_location_history(tileId, session_json, email, password, remember, start_ms, end_ms):
-    """One explicitly requested last-24h owner history read; never polls.
+    """One explicitly requested owner history read (24h/7d/30d bounded by the
+    caller and validated here); never polls, paginates or retries denials.
 
     Kotlin revalidates current local assignment and consent when accepting
     this scoped result. No coordinates, IDs or account data in diagnostics.

@@ -9,7 +9,7 @@ import java.util.UUID
 class TrackerActivityVaultTest {
     @Test fun optionalAcknowledgementsAndCutoffRoundTripWithoutGrantLoss() {
         val now = System.currentTimeMillis()
-        val grant = CollarGrant("0123456789abcdef", "Keys", null, ByteArray(16) { 1 })
+        val grant = CollarGrant("0123456789abcdef", "Keys", null, ByteArray(16) { 1 }, AccountTrackerRole.OWNER)
         val dog = DogCollar(UUID.randomUUID().toString(), "Keys", grant.id,
             assignmentRevision = 3, acknowledgements = listOf(TrackerAck(TrackerAckKind.STOP, now - 1, true),
                 TrackerAck(TrackerAckKind.RING, now - 2)), activityClearedAt = now - 1000)
@@ -28,11 +28,11 @@ class TrackerActivityVaultTest {
 
     @Test fun renameAndReauthorisePreserveHistoryReplaceAndRemoveDoNot() {
         val now = System.currentTimeMillis()
-        val grant = CollarGrant("0123456789abcdef", "Keys", null, ByteArray(16))
+        val grant = CollarGrant("0123456789abcdef", "Keys", null, ByteArray(16), AccountTrackerRole.OWNER)
         val row = EnrolledCollar(DogCollar(UUID.randomUUID().toString(), "Keys", grant.id, assignmentRevision = 7,
             acknowledgements = listOf(TrackerAck(TrackerAckKind.RING, now)), activityClearedAt = now - 5000), grant)
-        val same = CollarGrant(grant.id, "Keys", null, ByteArray(16))
-        val replacement = CollarGrant("1123456789abcdef", "Other", null, ByteArray(16))
+        val same = CollarGrant(grant.id, "Keys", null, ByteArray(16), AccountTrackerRole.OWNER)
+        val replacement = CollarGrant("1123456789abcdef", "Other", null, ByteArray(16), AccountTrackerRole.OWNER)
         try {
             val renamed = DogMutations.rename(listOf(row), row.dog.id, "Car keys").single()
             assertEquals(row.dog.acknowledgements, renamed.dog.acknowledgements)
@@ -53,7 +53,7 @@ class TrackerActivityVaultTest {
         val now = System.currentTimeMillis()
         val entries = (1L..AckHistory.MAX_ENTRIES.toLong()).map { TrackerAck(TrackerAckKind.STOP, now - it, true) }
         val rows = (0 until CollarVaultCodec.MAX_ROWS).map { i ->
-            val grant = CollarGrant("synthetic-" + i.toString().padStart(2, '0') + "x".repeat(116), "界".repeat(100), null, ByteArray(16))
+            val grant = CollarGrant("synthetic-" + i.toString().padStart(2, '0') + "x".repeat(116), "界".repeat(100), null, ByteArray(16), AccountTrackerRole.OWNER)
             EnrolledCollar(DogCollar(UUID.randomUUID().toString(), "界".repeat(100), grant.id,
                 acknowledgements = entries), grant)
         }

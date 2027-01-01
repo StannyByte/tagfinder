@@ -5,6 +5,10 @@ package dev.stannybyte.tiledogs
  * below still needs the exact current CID, next receive nonce and MIC. */
 internal enum class ReadyControl(val diagnosticCode:String) {
     TKA_CHECK("TKA_CHECK_VERIFIED"),
+    REVERSE_DOUBLE_TEST("REVERSE_DOUBLE_TEST_VERIFIED"),
+    REVERSE_SINGLE_IGNORED("REVERSE_SINGLE_IGNORED"),
+    REVERSE_NOT_ARMED("REVERSE_TEST_NOT_ARMED"),
+    REVERSE_MALFORMED("REVERSE_TEST_MALFORMED"),
     TKA_NOT_NEGOTIATED("READY_TKA_NOT_NEGOTIATED"),
     TKA_MALFORMED("READY_TKA_MALFORMED"),
     CLOSE_0("READY_CHANNEL_CLOSE_0"),
@@ -21,7 +25,15 @@ internal object ReadyControlProtocol {
     // Modern TKA: features byte 1, bit 1; READY includes MPS at index 0.
     // Deliberately not the separate legacy feature flag.
     fun tkaAdvertised(ready:ByteArray):Boolean=ready.size>=8&&(ready[2].toInt() and 0x02)!=0
-    fun classify(reply:TileProtocol.Reply,negotiated:Boolean):ReadyControl=when(reply.code){
+    // TDT feature byte 0, bit 2; READY includes MPS at index 0.
+    fun tdtAdvertised(ready:ByteArray):Boolean=ready.size>=8&&(ready[1].toInt() and 0x04)!=0
+    fun classify(reply:TileProtocol.Reply,negotiated:Boolean,reverseAllowed:Boolean=false):ReadyControl=when(reply.code){
+        0x06 -> when {
+            !reverseAllowed -> ReadyControl.REVERSE_NOT_ARMED
+            reply.payload.contentEquals(byteArrayOf(0x02,0x02)) -> ReadyControl.REVERSE_DOUBLE_TEST
+            reply.payload.contentEquals(byteArrayOf(0x02,0x00)) -> ReadyControl.REVERSE_SINGLE_IGNORED
+            else -> ReadyControl.REVERSE_MALFORMED
+        }
         0x0A -> when {
             reply.payload.size!=1||reply.payload[0]!=0x03.toByte() -> ReadyControl.TKA_MALFORMED
             !negotiated -> ReadyControl.TKA_NOT_NEGOTIATED
@@ -36,12 +48,12 @@ internal object ReadyControlProtocol {
         }
         else -> ReadyControl.UNKNOWN
     }
-    fun inspect(cid:Int,key:ByteArray,nextReceiveNonce:Long,frame:ByteArray,negotiated:Boolean):ReadyControl {
+    fun inspect(cid:Int,key:ByteArray,nextReceiveNonce:Long,frame:ByteArray,negotiated:Boolean,reverseAllowed:Boolean=false):ReadyControl {
         if(frame.isEmpty()||(frame[0].toInt() and 255)!=cid)return ReadyControl.WRONG_CID
         if(nextReceiveNonce<=0||frame.size !in 6..27)return ReadyControl.MALFORMED
         return try {
             val reply=TileProtocol.parseChannel(cid,key,nextReceiveNonce,frame)?:return ReadyControl.WRONG_CID
-            classify(reply,negotiated)
+            classify(reply,negotiated,reverseAllowed)
         }catch(e:OperationFailure){if(e.code=="REPLY_MIC")ReadyControl.BAD_MIC else ReadyControl.MALFORMED}
         catch(_:IllegalArgumentException){ReadyControl.MALFORMED}
     }

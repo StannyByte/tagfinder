@@ -44,7 +44,7 @@ jobs:
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
       - name: Test and build unsigned release and instrumentation test APK
-        run: ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleRelease :app:lintRelease -PtagFinderPublicUpdateRepo=StannyByte/tagfinder --console=plain
+        run: ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleRelease :app:lintRelease -PtagFinderPublicUpdateRepo=StannyByte/tile-app-alternative --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-android-release
@@ -70,6 +70,8 @@ jobs:
           echo "2984a3347b6485d1badbf973ec0eb8ea49c7333f9cad53811103842bc1c3385f  app/src/main/python/tile_legacy_compat/exceptions.py" | sha256sum -c -
           python -m pip install -r requirements-owner.txt
           python -m unittest discover -s tests -p test_owner_account.py
+          python -m unittest discover -s tests -p test_owner_ringtone_catalog.py
+          python -m unittest discover -s tests -p test_owner_sharing.py
           python -m unittest discover -s tests -p test_update_manifest.py
           python -m unittest discover -s app/src/test/python -p test_network_map.py
           python tools/map-style/build-dark.py --check

@@ -69,7 +69,7 @@ class UpdaterQaDeviceTest {
         val existing=vault.load()
         try{
             if(existing.isEmpty()){
-                val fixture=CollarGrant("0011223344556677","Synthetic Keys",null,ByteArray(16))
+                val fixture=CollarGrant("0011223344556677","Synthetic Keys",null,ByteArray(16), AccountTrackerRole.OWNER)
                 try{vault.mergeAuthorised(listOf(fixture))}finally{fixture.close()}
             }else check(existing.all{it.dog.name=="Synthetic Keys"})
         }finally{existing.forEach{it.close()}}

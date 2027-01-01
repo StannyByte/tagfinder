@@ -44,13 +44,14 @@ internal object CollarVaultCodec {
                     val radioAt = optionalLong(row, "seenAt")?.takeIf { it > 0 }
                     val rssi = if (radioAt != null) optionalLong(row, "rssi")?.takeIf { it in -127L..-1L }?.toInt() else null
                     val metadata = if (revision >= 2) CollarMetadataCodec.read(row) else CollarMetadata()
-                    val verified = row.optJSONArray("verifiedRingSounds")?.let { sounds ->
-                        (0 until minOf(sounds.length(),RingSound.entries.size)).mapNotNull { index ->
-                            RingSound.entries.firstOrNull{it.builtInBeep&&it.name==sounds.opt(index)}
-                        }.toSet()
-                    }.orEmpty()
-                    val chosen=RingSound.fromStored(row.opt("ringSound") as? String).takeIf{selectableRingSound(it,verified)}?:RingSound.FIND
-                    val grant = CollarGrant(grantId, title, address, key)
+                    // Legacy ringSound/verifiedRingSounds keys from older app
+                    // versions are ignored: Ring always uses the installed Find tone.
+                    // Old rows did not record ownership. Preserve locally
+                    // provisioned grants without claiming they were owners.
+                    val role = if (!row.has("accountRole")) AccountTrackerRole.LEGACY else
+                        AccountTrackerRole.valueOf(row.getString("accountRole"))
+                    require(role.canPersistOfflineGrant)
+                    val grant = CollarGrant(grantId, title, address, key, role)
                     result.add(EnrolledCollar(
                         DogCollar(id, name, grant.id, radioAt, rssi, photo,
                             assignment, metadata.location?.takeIf { radioAt != null && it.seenAt <= radioAt }, metadata.battery,
@@ -59,7 +60,14 @@ internal object CollarVaultCodec {
                             // Older previews used last-seen for cached RSSI; do
                             // not relabel that unknown-age sample as current.
                             optionalLong(row, "signalAt")?.takeIf { rssi != null && radioAt != null && it in 1L..radioAt },
-                            if(revision>=2)chosen else RingSound.FIND,if(revision>=2)verified else emptySet()), grant
+                            TrackerDeviceInfoCodec.parse(row.optJSONObject("deviceInfo"),System.currentTimeMillis()),
+                            // Older vaults were all visible. Malformed new visibility
+                            // data is conservatively hidden until explicitly restored.
+                            row.has("hiddenLocally") && row.opt("hiddenLocally") != false,
+                            optionalLong(row,"localBatteryReplacedAt")?.takeIf{it in TrackerDeviceInfoCodec.MIN_DATE_MS..System.currentTimeMillis()},
+                            // Optional owner note: malformed/oversized data is ignored
+                            // without losing the valid owner grant.
+                            runCatching{OwnerCard.validatedNote(row.opt("ownerNote") as? String)}.getOrNull()), grant
                     ))
                 } catch (e: Exception) {
                     key.fill(0)
@@ -91,11 +99,15 @@ internal object CollarVaultCodec {
                         .put("seenAt", record.dog.seenAt)
                         .put("rssi", record.dog.rssi)
                         .put("signalAt", record.dog.signalAt)
-                        .put("ringSound", record.dog.ringSound.name)
-                        .put("verifiedRingSounds",JSONArray(record.dog.verifiedRingSounds.filter{it.builtInBeep}.map{it.name}.sorted()))
                         .put("photoRevision", record.dog.photoRevision)
                         .put("assignmentRevision", record.dog.assignmentRevision)
+                        .put("accountRole", record.grant.accountRole.name)
                         .put("authKey", Base64.getEncoder().encodeToString(key))
+                    if(record.dog.hiddenLocally)row.put("hiddenLocally",true)
+                    record.dog.localBatteryReplacedAt?.takeIf{it in TrackerDeviceInfoCodec.MIN_DATE_MS..System.currentTimeMillis()}
+                        ?.let{row.put("localBatteryReplacedAt",it)}
+                    record.dog.ownerContactNote?.let{row.put("ownerNote",it)}
+                    record.dog.deviceInfo?.takeIf { it.hasData }?.let { row.put("deviceInfo",TrackerDeviceInfoCodec.write(it)) }
                     val now = System.currentTimeMillis()
                     val cutoff = record.dog.activityClearedAt?.takeIf { ActivityRetention.valid(it, now) }
                     val activity = AckHistory.retain(record.dog.acknowledgements, now).filter { cutoff == null || it.at > cutoff }
@@ -125,11 +137,13 @@ internal object CollarVaultCodec {
             ProfileId.isValid(it.dog.id) &&
                 it.dog.name.isNotBlank() && it.dog.name.length <= 100 &&
                 it.dog.transportId == it.grant.id &&
+                it.grant.accountRole.canPersistOfflineGrant &&
                 (it.dog.photoRevision == null || ProfileId.isValid(it.dog.photoRevision)) &&
                 it.dog.assignmentRevision >= 0 &&
                 (it.dog.seenAt == null || it.dog.seenAt > 0) &&
                 (it.dog.rssi == null || (it.dog.seenAt != null && it.dog.rssi in -127..-1)) &&
-                (it.dog.signalAt == null || (it.dog.rssi != null && it.dog.seenAt != null && it.dog.signalAt in 1L..it.dog.seenAt))
+                (it.dog.signalAt == null || (it.dog.rssi != null && it.dog.seenAt != null && it.dog.signalAt in 1L..it.dog.seenAt)) &&
+                (it.dog.ownerContactNote == null || OwnerCard.isStoredNoteValid(it.dog.ownerContactNote))
         })
     }
 

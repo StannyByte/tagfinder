@@ -3,6 +3,19 @@ package dev.stannybyte.tiledogs
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Explicit owner-selectable history windows; 30 days is the widest window
+ * supported by the published provider example and the official app's plan. */
+internal enum class TileHistoryRange(val windowMs: Long, val shortLabel: String, val description: String) {
+    LAST_24_HOURS(24L * 60 * 60 * 1000, "24h", "last 24 hours"),
+    LAST_7_DAYS(7L * 24 * 60 * 60 * 1000, "7d", "last 7 days"),
+    LAST_30_DAYS(30L * 24 * 60 * 60 * 1000, "30d", "last 30 days");
+
+    companion object {
+        val DEFAULT = LAST_24_HOURS
+        fun forDuration(duration: Long): TileHistoryRange? = entries.firstOrNull { it.windowMs == duration }
+    }
+}
+
 /** Actual provider-reported points, not a route, movement trace, GPS promise
  * or estimated accuracy. Never print coordinates in diagnostics. */
 internal data class TileHistoryPoint(val latitude: Double, val longitude: Double, val reportedAt: Long) {
@@ -18,7 +31,9 @@ internal data class TileHistoryPoint(val latitude: Double, val longitude: Double
 internal data class TileHistorySnapshot(
     val rangeStart: Long, val rangeEnd: Long, val fetchedAt: Long,
     val points: List<TileHistoryPoint>, val truncated: Boolean,
+    val providerPoints: Int? = null, val providerComplete: Boolean? = null,
 ) {
+    val range: TileHistoryRange? get() = TileHistoryRange.forDuration(rangeEnd - rangeStart)
     override fun toString() = "TileHistorySnapshot(redacted)"
 }
 
@@ -29,10 +44,19 @@ internal data class TileHistoryResult(val status: Status, val snapshot: TileHist
 
 /** Independently validate the normal owner read result. The Python layer also
  * validates exact same-origin request, membership and per-point tile UUID.
- * Milliseconds only, explicit requested 24h window, at most 128 points/item. */
+ * Milliseconds only, explicit requested window up to 30 days, at most 128
+ * newest points returned per item. providerPoints preserves the total the
+ * provider actually returned before that local display cap, and
+ * providerComplete records its optional Y/N hint. */
 internal object TileHistoryCodec {
-    const val QUERY_WINDOW_MS = 24L * 60 * 60 * 1000
+    const val MAX_QUERY_WINDOW_MS = 30L * 24 * 60 * 60 * 1000
     const val MAX_POINTS = 128
+    const val MAX_PROVIDER_POINTS = 2048
+    fun requestWindow(range: TileHistoryRange, end: Long): Pair<Long, Long> {
+        val start = end - range.windowMs
+        require(start > 0L)
+        return start to end
+    }
     private fun integer(obj: JSONObject, key: String): Long {
         val value = obj.get(key)
         require(value is Long || value is Int)
@@ -43,8 +67,22 @@ internal object TileHistoryCodec {
         require(value is Number)
         return value.toDouble()
     }
+    private fun optionalBoolean(obj: JSONObject, key: String): Boolean? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val value = obj.get(key)
+        require(value is Boolean)
+        return value as Boolean
+    }
+    private fun optionalProviderPoints(obj: JSONObject, points: Int): Int? {
+        if (!obj.has("providerPoints") || obj.isNull("providerPoints")) return null
+        val value = obj.get("providerPoints")
+        require(value is Int)
+        val count = value as Int
+        require(count >= points && count <= MAX_PROVIDER_POINTS)
+        return count
+    }
     private fun validRange(start: Long, end: Long, fetchedAt: Long, now: Long): Boolean =
-        start > 0 && end >= start && end - start <= QUERY_WINDOW_MS && fetchedAt >= end &&
+        start > 0 && end >= start && end - start <= MAX_QUERY_WINDOW_MS && fetchedAt >= end &&
             ActivityRetention.valid(fetchedAt, now)
 
     fun parseResponse(obj: JSONObject, target: NetworkMapTarget, requestedStart: Long,
@@ -61,7 +99,10 @@ internal object TileHistoryCodec {
             TileHistoryPoint(number(row, "latitude"), number(row, "longitude"), integer(row, "reportedAt"))
                 .also { require(it.reportedAt in start..end) }
         }.distinct().sortedByDescending { it.reportedAt }
-        TileHistorySnapshot(start, end, fetched, points, truncated)
+        val providerPoints = optionalProviderPoints(obj, points.size)
+        val providerComplete = optionalBoolean(obj, "providerComplete")
+        if (providerPoints != null) require(providerPoints >= points.size)
+        TileHistorySnapshot(start, end, fetched, points, truncated, providerPoints, providerComplete)
     }.getOrNull()
 
     /** Compact tuples bound worst-case encrypted history storage for 16 items.
@@ -72,7 +113,10 @@ internal object TileHistoryCodec {
             value.points.take(MAX_POINTS).forEach { point ->
                 put(JSONArray().put(point.latitude).put(point.longitude).put(point.reportedAt))
             }
-        })
+        }).apply {
+            value.providerPoints?.let { put("providerPoints", it) }
+            value.providerComplete?.let { put("providerComplete", it) }
+        }
     fun decode(obj: JSONObject?, now: Long): TileHistorySnapshot? = runCatching {
         requireNotNull(obj)
         val start = integer(obj, "start"); val end = integer(obj, "end"); val fetched = integer(obj, "fetched")
@@ -87,7 +131,9 @@ internal object TileHistoryCodec {
             TileHistoryPoint(lat.toDouble(), lon.toDouble(), (ts as Number).toLong())
                 .also { require(it.reportedAt in start..end) }
         }.distinct().filter { ActivityRetention.valid(it.reportedAt, now) }.sortedByDescending { it.reportedAt }
-        TileHistorySnapshot(start, end, fetched, points, truncated)
+        val providerPoints = optionalProviderPoints(obj, points.size)
+        val providerComplete = optionalBoolean(obj, "providerComplete")
+        TileHistorySnapshot(start, end, fetched, points, truncated, providerPoints, providerComplete)
     }.getOrNull()
 
     fun filter(raw: JSONObject, allowedKeys: List<String>, now: Long): JSONObject = JSONObject().apply {

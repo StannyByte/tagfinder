@@ -1,15 +1,15 @@
 # Synthetic BLE integration harness (test-only)
 
-This fixture uses Google's Bumble with Android Emulator's **virtual** Bluetooth medium (Netsim). It contains no real account information, collar credentials or host-adapter integration. It simulates the native client's expected authenticated ACK and state transitions; it does **not** establish an actual Tile's inbound MIC format, audible ringing, or audible Stop. In-memory GATT tests exercise a real Bumble virtual link, not Android itself. The Android Emulator run and real phone/physical tracker run are further independent gates.
+This fixture uses Google's Bumble with Android Emulator's **virtual** Bluetooth medium (Netsim). It contains no real account information, tracker credentials or host-adapter integration. It simulates the native client's expected authenticated ACK and state transitions; it does **not** establish an actual Tile's inbound MIC format, audible ringing, or audible Stop. In-memory GATT tests exercise a real Bumble virtual link, not Android itself. The Android Emulator run and real phone/physical tracker run are further independent gates.
 
 ## Verified synthetic fixture
 
 - Display: **Test Tracker** (fictional fixture only).
 - Fixed synthetic identity `0011223344556677`, static random virtual address `C0:11:22:33:44:55`, public test key bytes 00..0f. Never use this as an owner's real credential.
-- FEED service UUID **and** selectable version-0 or synthetic owner-derived version-2 FEED service data; v2 uses an unrelated virtual random address, never a real collar. name in scan response so legacy advertising stays under 31 bytes. WRITE_WITHOUT_RESPONSE command and NOTIFY reply characteristics, including automatically managed CCCD.
+- FEED service UUID **and** selectable version-0 or synthetic owner-derived version-2 FEED service data; v2 uses an unrelated virtual random address, never a real tracker. name in scan response so legacy advertising stays under 31 bytes. WRITE_WITHOUT_RESPONSE command and NOTIFY reply characteristics, including automatically managed CCCD.
 - Client owner proof (synthetic key), signed command verification, simulation-only Ring/Stop and signed responses. Ring simulation state persists across Bluetooth disconnect/reconnect and changes only when Stop is applied, unless the optional synthetic timed-song expiry is enabled. Modes for missing Ring ACK, Stop rejection, corrupted Stop response MIC, and injected unexpected GATT loss after an acknowledged Ring.
 - JSON outcome events; no raw packets or credentials. Test-only transport hardcoded to loopback Netsim, no USB or host HCI.
-- Source reference: [python-tile-ble](https://github.com/joostlek/python-tile-ble) (MIT), [node-tile](https://github.com/lesleyxyz/node-tile) (MIT), [unmerged Stop research PR](https://github.com/joostlek/python-tile-ble/pull/36). Fixture implements independent test expectations and synthetic incoming MIC; no claim that the open PR was released or physical stop works on any given collar.
+- Source reference: [python-tile-ble](https://github.com/joostlek/python-tile-ble) (MIT), [node-tile](https://github.com/lesleyxyz/node-tile) (MIT), [unmerged Stop research PR](https://github.com/joostlek/python-tile-ble/pull/36). Fixture implements independent test expectations and synthetic incoming MIC; no claim that the open PR was released or physical stop works on any given tracker.
 
 ## Reproduce local self-tests (no emulator, no physical radio)
 

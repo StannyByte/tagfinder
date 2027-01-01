@@ -15,10 +15,13 @@ internal class TileDogsApplication : Application(), DogWidgetRuntimeProvider {
     override val dogWidgetRuntime: DogWidgetRuntime get() = services.widgets
 }
 internal class AppServices(private val app:Application) {
-    val repository=DogRepository(SecureCollarStore(app),DogPhotoStore(app))
+    val repository:DogRepository=DogRepository(SecureCollarStore(app),DogPhotoStore(app),
+        onBatteryRecorded={target,reading->alerts.freshBattery(target,reading)})
     val diagnostics=RedactedDiagnostics(app)
     val ownerAccount=OwnerAccountClient(app)
     val network=TileNetworkClient(app)
+    val ringtones=TileRingtoneClient(app)
+    val sharing=TileSharingClient(app)
     private val preferences=app.getSharedPreferences("tile_dogs_ui",0)
     private val applicationScope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     private var widgetRefresh:Job?=null
@@ -29,14 +32,21 @@ internal class AppServices(private val app:Application) {
     val updateInstaller=UpdateInstaller(app,updateHandoff)
     val requiredPermissions=arrayOf(Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT)
     fun permitted()=requiredPermissions.all{app.checkSelfPermission(it)==PackageManager.PERMISSION_GRANTED}
-    val radio=DogRadioCoordinator(repository,BluetoothTransport(app,onSoundCapability={ capability ->
+    val radio:DogRadioCoordinator=DogRadioCoordinator(repository,BluetoothTransport(app,onSoundCapability={ capability ->
         diagnostics.record(DiagnosticEvent(DiagnosticKind.COMMAND,action=RingAction.CHECK,
             code=capability.diagnosticCode))
     },onReadyControl={ code ->
         diagnostics.record(DiagnosticEvent(DiagnosticKind.COMMAND,action=RingAction.CHECK,code=code))
     }),diagnostics,RingSafetyJournal(app),
         permitted=::permitted,settings=::ringSettings,onStateChanged=::refreshWidgets,
+        onAssignmentsChanged={alerts.assignmentsChanged()},warmEnabled=::warmConnections,
         updateHandoff=updateHandoff)
+    val alerts:TrackerAlerts by lazy{TrackerAlerts(app,repository,radio,::permitted,::mapEnabled)}
+    val phoneFind:PhoneFindController by lazy{PhoneFindController(app,radio,::permitted,updateHandoff)}
+    fun warmConnections()=preferences.getBoolean("warm_connections",true)
+    fun saveWarmConnections(enabled:Boolean){
+        check(preferences.edit().putBoolean("warm_connections",enabled).commit())
+    }
     fun ringSettings()=RingSettings(
         RingVolume.entries.firstOrNull{it.name==preferences.getString("ring_volume","HIGH")}?:RingVolume.HIGH,
         preferences.getInt("ring_seconds",15).coerceIn(3,30))
