@@ -1,0 +1,1 @@
+Synthetic non-executable updater test APKs are generated into build/ by the Gradle generateUpdaterTestFixtures task using fresh disposable keys. They are not included in release APKs or tracked source. See scripts/create_updater_test_apks.py.

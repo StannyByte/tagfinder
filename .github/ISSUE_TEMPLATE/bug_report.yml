@@ -1,0 +1,48 @@
+name: Tracker or app problem
+description: Report a reproducible issue using redacted, non-sensitive evidence.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never include a Tile/Life360 email, password, session token, authorisation key, device ID/MAC address, exact private location, full app-data archive or sensitive screenshot.
+  - type: input
+    attributes:
+      label: Tag Finder version
+      placeholder: e.g. 0.2.1-preview
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Android version and phone model
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Tracker model and firmware (if known)
+      description: Model only; no serial number or unique device ID.
+  - type: dropdown
+    attributes:
+      label: Test type
+      options:
+        - Real owned tracker
+        - Android emulator with synthetic peripheral
+        - Unit or synthetic API test
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include steps, expected result, actual result, and whether any physical sound was heard/stopped.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Redacted diagnostic codes (optional)
+      description: Review in-app diagnostic output before sharing. Do not attach private account/device data or locations.
+  - type: checkboxes
+    attributes:
+      label: Privacy
+      options:
+        - label: I have removed personal and sensitive data from this report.
+          required: true

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img" aria-labelledby="title">
+  <title id="title">Tag Finder</title>
+  <defs><clipPath id="mask"><rect width="108" height="108" rx="24"/></clipPath></defs>
+  <g clip-path="url(#mask)">
+    <rect width="108" height="108" fill="#6543EB"/>
+    <!-- A single flat, 45-degree shadow; every glyph is an original vector. -->
+    <path fill="#4C32BF" d="M68 28C75 31 79 35 82 42L108 68V108H77L28 59 48 39 63 37Z"/>
+    <!-- Tag silhouette + eyelet -->
+    <path fill="#FFF" fill-rule="evenodd" d="M30 57.5 47.5 40Q49.5 38 52.5 38H63Q67 38 67 42V52.5Q67 55 65 57L47.5 74.5Q45.5 76.5 43.5 74.5L30 61Q28.2 59.2 30 57.5ZM58.3 42.4A4.6 4.6 0 1 0 58.3 51.6 4.6 4.6 0 1 0 58.3 42.4Z"/>
+    <!-- Two short location signal arcs, distinct from the tag's eyelet. -->
+    <path fill="none" stroke="#FFF" stroke-width="5" stroke-linecap="round" d="M68 30Q77.9 32.6 81 42.5M67.5 22.5Q83.2 25.8 88 41.5" transform="translate(-2 1)"/>
+  </g>
+</svg>

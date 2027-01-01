@@ -1,0 +1,82 @@
+name: Verify Tag Finder
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install pinned Android SDK command-line tools and platform 37
+        run: |
+          sdk="$RUNNER_TEMP/android-sdk"
+          archive="$RUNNER_TEMP/android-command-line-16111833.zip"
+          curl --fail --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip \
+            --output "$archive"
+          echo "0877a1d048fe4a24efe2eff536ca4223f7adeb58648bb81909d33c446918cfa8  $archive" | sha256sum -c -
+          mkdir -p "$sdk/cmdline-tools"
+          unzip -q "$archive" -d "$sdk/cmdline-tools"
+          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null
+          "$sdkmanager" --sdk_root="$sdk" 'platforms;android-37.0' 'build-tools;37.0.0' 'platform-tools'
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+      - name: Test and build unsigned release and instrumentation test APK
+        run: ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleRelease :app:lintRelease -PtagFinderPublicUpdateRepo=StannyByte/tagfinder --console=plain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-android-release
+          path: app/build/outputs/apk/release/*-unsigned.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-unit-results
+          path: app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+  owner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Verify unmodified vendor-compatibility library and synthetic owner flow
+        run: |
+          echo "52873041fe0d409d14134580c22e0ae5eeabce1b9cdeeb056730b0c8bf9856a0  app/src/main/python/tile_legacy_compat/cloud.py" | sha256sum -c -
+          echo "2984a3347b6485d1badbf973ec0eb8ea49c7333f9cad53811103842bc1c3385f  app/src/main/python/tile_legacy_compat/exceptions.py" | sha256sum -c -
+          python -m pip install -r requirements-owner.txt
+          python -m unittest discover -s tests -p test_owner_account.py
+          python -m unittest discover -s tests -p test_update_manifest.py
+          python -m unittest discover -s app/src/test/python -p test_network_map.py
+          python tools/map-style/build-dark.py --check
+  synthetic-ble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exercise synthetic authenticated virtual GATT Ring/Stop
+        working-directory: emulator-harness
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.lock
+          PYTHONDONTWRITEBYTECODE=1 python -m unittest -v
