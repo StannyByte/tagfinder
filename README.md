@@ -7,17 +7,17 @@
 </div>
 
 <div align="center">
-  <img src="assets/screenshots/trackers.png" width="190" alt="Tracker list with fictional Keys, Wallet and Luggage">
-  <img src="assets/screenshots/grid.png" width="190" alt="Grid layout with fictional trackers">
-  <img src="assets/screenshots/map.png" width="190" alt="Last-reported map with fictional demo points">
-  <img src="assets/screenshots/detail.png" width="190" alt="Tracker details for a fictional Keys tracker">
+  <img src="assets/screenshots/trackers.png" width="140" alt="Tracker list with fictional Keys, Wallet and Luggage">
+  <img src="assets/screenshots/grid.png" width="140" alt="Grid layout with fictional trackers">
+  <img src="assets/screenshots/map.png" width="140" alt="Last-reported map with fictional demo points">
+  <img src="assets/screenshots/detail.png" width="140" alt="Tracker details for a fictional Keys tracker">
 </div>
 
 <div align="center">
-  <img src="assets/screenshots/manage.png" width="190" alt="Manage sheet for a tracker">
-  <img src="assets/screenshots/ringtone.png" width="190" alt="Official Tile ringtone picker">
-  <img src="assets/screenshots/history.png" width="190" alt="Location history page with fictional reports">
-  <img src="assets/screenshots/settings.png" width="190" alt="Settings page">
+  <img src="assets/screenshots/manage.png" width="140" alt="Manage sheet for a tracker">
+  <img src="assets/screenshots/ringtone.png" width="140" alt="Official Tile ringtone picker">
+  <img src="assets/screenshots/history.png" width="140" alt="Location history page with fictional reports">
+  <img src="assets/screenshots/settings.png" width="140" alt="Settings page">
 </div>
 
 ## A Tile app alternative for Android
